@@ -1,0 +1,21 @@
+rules:
+  port_scan_threshold: 50
+  host_scan_threshold: 30
+  syn_threshold: 50
+  host_scan_syn_threshold: 30
+  host_scan_max_ports: 5
+  syn_flood_threshold: 500
+flow:
+  idle_timeout: 60
+  window_size: 60
+
+capture:
+  check_interval: 1
+
+logging:
+  path: logs/alerts.log
+  max_bytes: 26214400
+  backup_count: 3
+
+database:
+  retry_interval: 10

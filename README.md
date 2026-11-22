@@ -8,15 +8,17 @@ cybersecurity, network traffic analysis, and machine learning.
 
 Built with Python, Scapy, Pandas, and Scikit-learn, the system combines
 Isolation Forest with rule-based detection to identify suspicious
-network activity in PCAP files.
+network activity in PCAP files and live network traffic.
 
 ## Features
 
-- Automated PCAP analysis
+- Offline PCAP analysis and live traffic monitoring
 - Bidirectional network flow extraction
 - Flow-based and host-based feature extraction
-- Machine learning and rule-based detection
-- Port scanning detection
+- Hybrid machine learning and rule-based detection
+- Port Scan, Host Scan and SYN Flood detection
+- PostgreSQL storage with automatic reconnection
+- YAML-based configuration and automatic log rotation
 - CLI reporting and CSV export
 
 ## Installation
@@ -49,26 +51,33 @@ The trained model is saved to `models/isolation_forest.joblib`.
 
 ## Usage
 
-A pretrained Isolation Forest model is included in the repository.
-Model training is optional.
+Activate the virtual environment:
 
-Place PCAP files in `data/pcaps/` and run:
+```bash
+source venv/bin/activate
+```
 
-    python main.py
-
-Analysis results are saved to `data/anomalies.csv`.
-
-### Offline Analysis
-
-The system includes a PCAP analyzer that processes captured network traffic and detects potential anomalies using machine learning and rule-based detection.
-
-To analyze PCAP files, place them in `data/pcaps/` and run:
+### Offline mode
 
 ```bash
 python main.py --mode offline
 ```
 
-Analysis results are saved to `data/anomalies.csv`.
+### Live mode
+
+```bash
+sudo venv/bin/python main.py --mode live --interface eth0
+```
+
+### Command-line arguments
+
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--mode` | Analysis mode (`offline` or `live`) | `offline` |
+| `--interface` | Network interface for live capture | None |
+| `--timeout` | Flow inactivity timeout in seconds | 60 |
+| `--no-sql` | Disable PostgreSQL storage | Disabled |
+| `--help` | Display available arguments | — |
 
 ## Database Setup
 
@@ -86,22 +95,45 @@ Start PostgreSQL:
 ```bash
 docker compose up -d
 ```
+## Configuration
+
+Detection thresholds, flow timeouts, capture intervals,
+database retry intervals, and log rotation settings
+can be modified in `config.yaml`.
 
 The database schema is initialized automatically on the first startup.
 
 ## Preliminary Results
 
-| Test scenario | Total flows | Flagged flows | Anomaly rate |
-|---|---:|---:|---:|
-| Personal traffic | 1516 | 196 | 12.93% |
-| Traffic analysis exercise | 749 | 6 | 0.80% |
-| Laboratory port scan | 1160 | 1138 | 98.10% |
+| Metric | Result |
+|---|---:|
+| PCAP files analyzed | 2 |
+| Total network flows | 2265 |
+| Normal flows | 1808 |
+| Flagged flows | 457 |
+| Anomaly rate | 20.18% |
 
-The rule-based engine successfully detected laboratory port scanning
-activity that was missed by Isolation Forest.
+### Detection Breakdown
 
-These results are preliminary and do not represent validated
+| Detection source | Flagged flows |
+|---|---:|
+| Rule-based | 255 |
+| Machine learning | 108 |
+| ML + Rules | 94 |
+
+These results demonstrate the complementary nature of
+machine learning and rule-based detection.
+
+The results are preliminary and do not represent validated
 attack detection accuracy.
+
+## Testing
+
+```bash
+python -m tests.test_flow_manager
+python -m tests.test_rule_engine
+python -m tests.test_detection
+```
 
 ## Training Dataset
 
@@ -112,10 +144,11 @@ Public dataset: [Network traffic for machine learning classification](https://da
 
 ## Limitations
 
-- Offline PCAP analysis only
 - IPv4 support only
 - Potential false positives
 - Limited rule coverage
+- No automatic recovery of alerts missed during database downtime
+- Limited validation against labeled attack datasets
 
 This project is intended for educational and demonstration purposes
 and is not designed for production use.

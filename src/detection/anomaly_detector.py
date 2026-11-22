@@ -1,5 +1,7 @@
 import pandas as pd
 import joblib
+import psycopg
+import argparse
 
 from pathlib import Path
 from src.detection.rule_engine import detect_rules
@@ -68,6 +70,15 @@ class AnomalyDetector:
 
 
 def main():
+	parser = argparse.ArgumentParser()
+
+	parser.add_argument(
+		"--no-sql",
+		action="store_true"
+	)
+
+	args = parser.parse_args()
+
 	detector = AnomalyDetector()
 
 	df = pd.read_csv(DATA_PATH)
@@ -79,10 +90,18 @@ def main():
 
 	results.to_csv("data/anomalies.csv", index=False)
 
-	run_id = create_analysis_run("offline")
-	save_flows(results, run_id)
+	if not args.no_sql:
+		try:
+			run_id = create_analysis_run("offline")
+			save_flows(results, run_id)
 
-	print("\nResults saved to data/anomalies.csv")
+		except psycopg.Error as e:
+			print(f"[WARNING] Database unavailable: {e}")
+			print("[INFO] Use --no-sql to disable PostgreSQL storage.")
+	else:
+		print("[INFO] PostgreSQL storage disabled")
+
+	print("Results saved to data/anomalies.csv")
 
 
 if __name__ == "__main__":

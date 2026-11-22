@@ -1,7 +1,11 @@
 import logging
-from pathlib import Path
 
-LOG_PATH = Path("logs/alerts.log")
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
+from src.config import config
+
+
+LOG_PATH = Path(config["logging"]["path"])
 
 
 def setup_logger():
@@ -12,7 +16,12 @@ def setup_logger():
 	logger.propagate = False
 
 	if not logger.handlers:
-		handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
+		handler = RotatingFileHandler(
+			LOG_PATH,
+			maxBytes=config["logging"]["max_bytes"],
+			backupCount=config["logging"]["backup_count"],
+			encoding="utf-8"
+		)
 
 		formatter = logging.Formatter(
 			"%(asctime)s | %(message)s",

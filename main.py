@@ -3,6 +3,7 @@ import argparse
 import subprocess
 import sys
 
+from src.config import config
 
 def main():
 	parser = argparse.ArgumentParser(
@@ -23,7 +24,13 @@ def main():
 	parser.add_argument(
 		"--timeout",
 		type=int,
-		default=60
+		default=config["flow"]["idle_timeout"]
+	)
+
+	parser.add_argument(
+		"--no-sql",
+		action="store_true",
+		help="Disable PostgreSQL storage"
 	)
 
 	args = parser.parse_args()
@@ -38,10 +45,12 @@ def main():
 		print("Starting offline NIDS...", flush=True)
 
 		for module in modules:
-			subprocess.run(
-				[sys.executable, "-m", module],
-				check=True
-			)
+			command = [sys.executable, "-m", module]
+
+			if args.no_sql and module == "src.detection.anomaly_detector":
+				command.append("--no-sql")
+
+			subprocess.run(command, check=True)
 
 		print("\nAnalysis completed!")
 
@@ -51,19 +60,18 @@ def main():
 
 		print("Starting live NIDS...", flush=True)
 
-		subprocess.run(
-			[
-				sys.executable,
-				"-m",
-				"src.capture.live_capture",
-				"--interface",
-				args.interface,
-				"--timeout",
-				str(args.timeout)
-			],
-			check=True
-		)
+		command = [
+			sys.executable,
+			"-m",
+			"src.capture.live_capture",
+			"--interface", args.interface,
+			"--timeout", str(args.timeout)
+		]
 
+		if args.no_sql:
+			command.append("--no-sql")
+
+		subprocess.run(command, check=True)
 
 if __name__ == "__main__":
 	try:

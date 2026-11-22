@@ -1,12 +1,16 @@
 from scapy.layers.inet import IP, TCP, UDP
-
+from src.config import config
 
 class FlowManager:
-	def __init__(self, timeout=60):
-		self.timeout = timeout
+	def __init__(self, timeout=None):
+		self.timeout = (
+			timeout if timeout is not None
+			else config["flow"]["idle_timeout"]
+		)
+
 		self.flows = {}
 		self.host_stats = {}
-		self.window_size = 60
+		self.window_size = config["flow"]["window_size"]
 		self.pending_flows = []
 	def get_flow_key(self, packet):
 		ip = packet[IP]
