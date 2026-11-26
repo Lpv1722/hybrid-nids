@@ -1,36 +1,53 @@
+
+import unittest
+
 from scapy.layers.inet import IP, TCP
+
 from src.processing.flow_manager import FlowManager
 
 
-manager = FlowManager(timeout=60)
+class TestFlowManager(unittest.TestCase):
 
-packet1 = IP(src="192.168.1.10", dst="192.168.1.20") / TCP(
-	sport=12345, dport=80, flags="S"
-)
+	def test_bidirectional_flow(self):
+		manager = FlowManager(timeout=60)
 
-packet2 = IP(src="192.168.1.20", dst="192.168.1.10") / TCP(
-	sport=80, dport=12345, flags="SA"
-)
+		packet1 = (
+			IP(
+				src="192.168.1.10",
+				dst="192.168.1.20"
+			) /
+			TCP(sport=12345, dport=80, flags="S")
+		)
 
-packet1.time = 1000
-packet2.time = 1001
+		packet2 = (
+			IP(
+				src="192.168.1.20",
+				dst="192.168.1.10"
+			) /
+			TCP(sport=80, dport=12345, flags="SA")
+		)
 
-manager.process_packet(packet1)
-manager.process_packet(packet2)
+		packet1.time = 1000
+		packet2.time = 1001
 
-flows = manager.expire_flows(1062)
+		manager.process_packet(packet1)
+		manager.process_packet(packet2)
 
-assert len(flows) == 1
+		flows = manager.expire_flows(1062)
 
-flow = flows[0]
+		self.assertEqual(len(flows), 1)
 
-assert flow["packet_count"] == 2
-assert flow["fwd_packets"] == 1
-assert flow["bwd_packets"] == 1
-assert flow["duration"] == 1
-assert flow["syn_count"] == 2
-assert flow["ack_count"] == 1
-assert flow["unique_dst_ports"] == 1
-assert flow["syn_only_count"] == 1
+		flow = flows[0]
 
-print("All tests passed!")
+		self.assertEqual(flow["packet_count"], 2)
+		self.assertEqual(flow["fwd_packets"], 1)
+		self.assertEqual(flow["bwd_packets"], 1)
+		self.assertEqual(flow["duration"], 1)
+		self.assertEqual(flow["syn_count"], 2)
+		self.assertEqual(flow["ack_count"], 1)
+		self.assertEqual(flow["unique_dst_ports"], 1)
+		self.assertEqual(flow["syn_only_count"], 1)
+
+
+if __name__ == "__main__":
+	unittest.main()

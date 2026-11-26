@@ -1,56 +1,73 @@
+
+import unittest
+
 from scapy.all import IP, TCP
 
 from src.processing.flow_manager import FlowManager
 from src.detection.rule_engine import detect_rules
 
 
-manager = FlowManager()
+class TestDetection(unittest.TestCase):
 
-for i in range(1, 101):
-	packet = IP(
-		src="192.168.1.10",
-		dst=f"192.168.1.{i + 100}"
-	) / TCP(
-		sport=12345,
-		dport=80,
-		flags="S"
-	)
+	def test_host_scan(self):
+		manager = FlowManager()
 
-	packet.time = 1200
+		for i in range(1, 101):
+			packet = (
+				IP(
+					src="192.168.1.10",
+					dst=f"192.168.1.{i + 100}"
+				) /
+				TCP(
+					sport=12345,
+					dport=80,
+					flags="S"
+				)
+			)
 
-	manager.process_packet(packet)
+			packet.time = 1200
+			manager.process_packet(packet)
 
-flows = manager.flush_flows()
+		flows = manager.flush_flows()
 
-assert len(flows) == 100
-assert flows[0]["unique_dst_ips"] == 100
-assert flows[0]["syn_only_count"] == 100
-assert detect_rules(flows[0]) == "Possible Host Scan"
+		self.assertEqual(len(flows), 100)
+		self.assertEqual(flows[0]["unique_dst_ips"], 100)
+		self.assertEqual(flows[0]["syn_only_count"], 100)
+		self.assertEqual(
+			detect_rules(flows[0]),
+			"Possible Host Scan"
+		)
 
-print("Host Scan integration test passed!")
+	def test_syn_flood(self):
+		manager = FlowManager()
 
-manager = FlowManager()
+		for i in range(1000):
+			packet = (
+				IP(
+					src="192.168.1.10",
+					dst="192.168.1.20"
+				) /
+				TCP(
+					sport=10000 + i,
+					dport=80,
+					flags="S"
+				)
+			)
 
-for i in range(1000):
-	packet = IP(
-		src="192.168.1.10",
-		dst="192.168.1.20"
-	) / TCP(
-		sport=10000 + i,
-		dport=80,
-		flags="S"
-	)
+			packet.time = 1200
+			manager.process_packet(packet)
 
-	packet.time = 1200
+		flows = manager.flush_flows()
 
-	manager.process_packet(packet)
+		self.assertEqual(len(flows), 1000)
+		self.assertEqual(flows[0]["unique_dst_ips"], 1)
+		self.assertEqual(flows[0]["unique_dst_ports"], 1)
+		self.assertEqual(flows[0]["syn_only_count"], 1000)
+		self.assertEqual(
+			detect_rules(flows[0]),
+			"Possible SYN Flood"
+		)
 
-flows = manager.flush_flows()
 
-assert len(flows) == 1000
-assert flows[0]["unique_dst_ips"] == 1
-assert flows[0]["unique_dst_ports"] == 1
-assert flows[0]["syn_only_count"] == 1000
-assert detect_rules(flows[0]) == "Possible SYN Flood"
-
-print("SYN Flood integration test passed!")
+if __name__ == "__main__":
+	unittest.main()
