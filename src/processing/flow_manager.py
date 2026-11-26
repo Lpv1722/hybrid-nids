@@ -1,5 +1,6 @@
 from scapy.layers.inet import IP, TCP, UDP
 from src.config import config
+from src.processing.host_activity_tracker import HostActivityTracker
 
 class FlowManager:
 	def __init__(self, timeout=None):
@@ -12,6 +13,11 @@ class FlowManager:
 		self.host_stats = {}
 		self.window_size = config["flow"]["window_size"]
 		self.pending_flows = []
+		self.handshake_timeout = config["flow"]["handshake_timeout"]
+		
+		self.host_activity = HostActivityTracker(
+			window_size=self.window_size
+		)
 	def get_flow_key(self, packet):
 		ip = packet[IP]
 
@@ -64,7 +70,14 @@ class FlowManager:
 			"syn_count": 0,
 			"ack_count": 0,
 			"fin_count": 0,
-			"rst_count": 0
+			"rst_count": 0,
+			"syn_ack_count": 0,
+			"handshake_timed_out": False,
+			"syn_time": None,
+			"syn_seen": False,
+			"syn_ack_seen": False,
+			"handshake_completed": False,
+			"connection_rejected": False
 		}
 	def update_flow(self, flow, packet):
 		ip = packet[IP]
@@ -93,14 +106,61 @@ class FlowManager:
 		if TCP in packet:
 			flags = int(packet[TCP].flags)
 
-			if flags & 0x02:
+			syn = bool(flags & 0x02)
+			ack = bool(flags & 0x10)
+			fin = bool(flags & 0x01)
+			rst = bool(flags & 0x04)
+
+			is_forward = (
+				(ip.src, src_port) ==
+				(flow["src_ip"], flow["src_port"])
+			)
+
+			if syn:
 				flow["syn_count"] += 1
-			if flags & 0x10:
+			if ack:
 				flow["ack_count"] += 1
-			if flags & 0x01:
+			if fin:
 				flow["fin_count"] += 1
-			if flags & 0x04:
+			if rst:
 				flow["rst_count"] += 1
+
+			if syn and ack:
+				flow["syn_ack_count"] += 1
+
+			if syn and not ack and not rst and is_forward:
+				if not flow["syn_seen"]:
+					flow["syn_time"] = timestamp
+
+				flow["syn_seen"] = True
+
+			elif syn and ack and not rst and not is_forward:
+				if flow["syn_seen"]:
+					flow["syn_ack_seen"] = True
+
+			elif ack and not syn and not rst and is_forward:
+				if (
+					flow["syn_ack_seen"]
+					and not flow["connection_rejected"]
+					and not flow["handshake_completed"]
+				):
+					flow["handshake_completed"] = True
+
+					window = int(flow["start_time"] // self.window_size)
+					key = (flow["src_ip"], window)
+
+					stats = self.host_stats.get(key)
+
+					if stats is not None:
+						if flow["handshake_timed_out"]:
+							stats["incomplete_connections"] -= 1
+							flow["handshake_timed_out"] = False
+
+						stats["successful_connections"] += 1
+
+			if rst and not flow["handshake_completed"]:
+				if flow["syn_seen"]:
+					flow["connection_rejected"] = True
 	def finalize_flow(self, flow):
 		duration = flow["end_time"] - flow["start_time"]
 
@@ -122,6 +182,39 @@ class FlowManager:
 			flow["total_bytes"] / duration if duration > 0 else 0
 		)
 
+		if flow["protocol"] != 6:
+			flow["connection_status"] = "not_tcp"
+
+		elif flow["handshake_completed"]:
+			flow["connection_status"] = "established"
+
+		elif flow["connection_rejected"]:
+			flow["connection_status"] = "rejected"
+
+		elif flow["syn_seen"]:
+			flow["connection_status"] = "incomplete"
+
+		else:
+			flow["connection_status"] = "unknown"
+
+		window = int(flow["start_time"] // self.window_size)
+		key = (flow["src_ip"], window)
+
+		stats = self.host_stats.get(key)
+
+		if stats is not None:
+			status = flow["connection_status"]
+
+			if status == "rejected":
+				if flow["handshake_timed_out"]:
+					stats["incomplete_connections"] -= 1
+
+				stats["rejected_connections"] += 1
+
+			elif status == "incomplete":
+				if not flow["handshake_timed_out"]:
+					stats["incomplete_connections"] += 1
+
 		return flow
 	def process_packet(self, packet):
 		if IP not in packet:
@@ -142,10 +235,33 @@ class FlowManager:
 		if is_new_flow:
 			self.flows[key] = self.create_flow(packet)
 
+		self.track_connection_attempt(packet, is_new_flow)
+
 		self.update_host_stats(packet, is_new_flow)
 		self.update_flow(self.flows[key], packet)
 		
+	def check_handshake_timeouts(self, current_time):
+		for flow in self.flows.values():
+			if (
+				flow["syn_seen"]
+				and not flow["handshake_completed"]
+				and not flow["connection_rejected"]
+				and not flow["handshake_timed_out"]
+				and flow["syn_time"] is not None
+				and current_time - flow["syn_time"] >= self.handshake_timeout
+			):
+				flow["handshake_timed_out"] = True
+
+				window = int(flow["start_time"] // self.window_size)
+				key = (flow["src_ip"], window)
+
+				stats = self.host_stats.get(key)
+
+				if stats is not None:
+					stats["incomplete_connections"] += 1
 	def expire_flows(self, current_time):
+		self.check_handshake_timeouts(current_time)
+		
 		for key, flow in list(self.flows.items()):
 			if current_time - flow["end_time"] > self.timeout:
 				self.pending_flows.append(self.finalize_flow(flow))
@@ -179,7 +295,10 @@ class FlowManager:
 				"dst_ports": set(),
 				"dst_ips": set(),
 				"connection_count": 0,
-				"syn_only_count": 0
+				"syn_only_count": 0,
+				"successful_connections": 0,
+				"rejected_connections": 0,
+				"incomplete_connections": 0
 			}
 
 		stats = self.host_stats[key]
@@ -208,6 +327,22 @@ class FlowManager:
 		flow["unique_dst_ips"] = len(stats.get("dst_ips", set()))
 		flow["connection_count"] = stats.get("connection_count", 0)
 		flow["syn_only_count"] = stats.get("syn_only_count", 0)
+
+		successful = stats.get("successful_connections", 0)
+		rejected = stats.get("rejected_connections", 0)
+		incomplete = stats.get("incomplete_connections", 0)
+
+		failed = rejected + incomplete
+		total = successful + failed
+
+		flow["successful_connections"] = successful
+		flow["rejected_connections"] = rejected
+		flow["incomplete_connections"] = incomplete
+		flow["failed_connections"] = failed
+
+		flow["failed_connection_ratio"] = (
+			failed / total if total > 0 else 0
+		)
 
 		return flow
 	def collect_ready_flows(self, current_time, force=False):
@@ -238,3 +373,26 @@ class FlowManager:
 		for key in list(self.host_stats):
 			if key[1] < current_window and key not in active_windows:
 				del self.host_stats[key]
+				
+	def track_connection_attempt(self, packet, is_new_flow):
+		if not is_new_flow or TCP not in packet:
+			return
+
+		flags = int(packet[TCP].flags)
+
+		syn = bool(flags & 0x02)
+		ack = bool(flags & 0x10)
+		rst = bool(flags & 0x04)
+
+		if not syn or ack or rst:
+			return
+
+		ip = packet[IP]
+		tcp = packet[TCP]
+
+		self.host_activity.add_connection_attempt(
+			src_ip=ip.src,
+			dst_ip=ip.dst,
+			dst_port=tcp.dport,
+			timestamp=float(packet.time)
+		)
