@@ -104,3 +104,9 @@ def save_live_alert(flow, run_id):
 		with conn.cursor() as cur:
 			flow_id = insert_flow(cur, flow, run_id)
 			insert_alert(cur, flow, flow_id)
+
+
+def save_host_alert(alert):
+	with get_connection() as conn:
+		with conn.cursor() as cur:
+			insert_alert(cur, alert, None)

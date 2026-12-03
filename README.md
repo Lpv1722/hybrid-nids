@@ -13,10 +13,11 @@ network activity in PCAP files and live network traffic.
 ## Features
 
 - Offline PCAP analysis and live traffic monitoring
-- Bidirectional network flow extraction
-- Flow-based and host-based feature extraction
-- Hybrid machine learning and rule-based detection
-- Port Scan, Host Scan and SYN Flood detection
+- Bidirectional network flow extraction and TCP handshake tracking
+- Sliding-window host activity tracking (`HostActivityTracker`)
+- Flow-based and host-based feature extraction (20 ML features)
+- Hybrid machine learning (Isolation Forest) and rule-based detection
+- Per-second sliding-window Port Scan, Host Scan, and SYN Flood detection in both live and offline modes
 - PostgreSQL storage with automatic reconnection
 - YAML-based configuration and automatic log rotation
 - CLI reporting and CSV export
@@ -105,34 +106,29 @@ The database schema is initialized automatically on the first startup.
 
 ## Preliminary Results
 
+### Offline PCAP Pipeline (`data/pcaps`)
+
 | Metric | Result |
 |---|---:|
 | PCAP files analyzed | 2 |
 | Total network flows | 2265 |
-| Normal flows | 1808 |
-| Flagged flows | 457 |
-| Anomaly rate | 20.18% |
+| Normal flows | 2073 |
+| Flagged flows | 192 |
+| Anomaly rate | 8.48% |
+| Sliding-window rule alerts | 0 |
 
-### Detection Breakdown
+### Labeled Evaluation (`data/testing`: benign, port scan, host scan, SYN flood)
 
-| Detection source | Flagged flows |
-|---|---:|
-| Rule-based | 255 |
-| Machine learning | 108 |
-| ML + Rules | 94 |
-
-These results demonstrate the complementary nature of
-machine learning and rule-based detection.
-
-The results are preliminary and do not represent validated
-attack detection accuracy.
+| Detector | Precision | Recall | F1-score | FPR |
+|---|---:|---:|---:|---:|
+| Isolation Forest (20 features) | 96.62% | 48.81% | 64.85% | 3.91% |
+| Rule Engine (Sliding Window) | 100.00% | 100.00% | 100.00% | 0.00% |
+| Hybrid Detection | 98.32% | 100.00% | 99.15% | 3.91% |
 
 ## Testing
 
 ```bash
-python -m tests.test_flow_manager
-python -m tests.test_rule_engine
-python -m tests.test_detection
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ## Training Dataset

@@ -16,6 +16,7 @@ data/**/*.csv
 # Trained models
 models/*.joblib
 models/*.pkl
+models/experiments/
 
 !models/isolation_forest.joblib
 
@@ -32,5 +33,3 @@ models/*.pkl
 
 # Logs
 logs/
-
-.env

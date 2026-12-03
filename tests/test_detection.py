@@ -68,6 +68,47 @@ class TestDetection(unittest.TestCase):
 			"Possible SYN Flood"
 		)
 
+	def test_sliding_window_cross_window_port_scan(self):
+		manager = FlowManager(timeout=60)
+
+		for port in range(1, 61):
+			timestamp = 55 if port <= 30 else 65
+			packet = (
+				IP(src="192.168.1.10", dst="192.168.1.20") /
+				TCP(sport=40000 + port, dport=port, flags="S")
+			)
+			packet.time = timestamp
+			manager.process_packet(packet)
+
+		# Before handshake timeout completes for first batch, no failed connections yet
+		self.assertEqual(manager.evaluate_rules(64), [])
+
+		# At t=75, both batches have timed out and are still within 60s sliding window
+		alerts = manager.evaluate_rules(75)
+
+		self.assertEqual(len(alerts), 1)
+		self.assertEqual(alerts[0]["src_ip"], "192.168.1.10")
+		self.assertEqual(alerts[0]["rule_alert"], "Possible Port Scan")
+		self.assertEqual(alerts[0]["unique_dst_ports"], 60)
+		self.assertEqual(alerts[0]["syn_only_count"], 60)
+
+	def test_sliding_window_syn_flood(self):
+		manager = FlowManager(timeout=60)
+
+		for i in range(500):
+			packet = (
+				IP(src="192.168.1.10", dst="192.168.1.20") /
+				TCP(sport=10000 + i, dport=80, flags="S")
+			)
+			packet.time = 100
+			manager.process_packet(packet)
+
+		alerts = manager.evaluate_rules(111)
+
+		self.assertEqual(len(alerts), 1)
+		self.assertEqual(alerts[0]["rule_alert"], "Possible SYN Flood")
+		self.assertEqual(alerts[0]["syn_only_count"], 500)
+
 
 if __name__ == "__main__":
 	unittest.main()

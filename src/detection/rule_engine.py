@@ -43,3 +43,33 @@ def detect_rules(flow):
 		alerts.append("Possible SYN Flood")
 
 	return ", ".join(alerts)
+
+
+def detect_host_rules(host_activity, current_time):
+	alerts = []
+
+	all_stats = host_activity.get_all_host_stats(current_time)
+
+	for src_ip, stats in all_stats.items():
+		rule_alert = detect_rules(stats)
+
+		if not rule_alert:
+			continue
+
+		alerts.append({
+			"src_ip": src_ip,
+			"timestamp": current_time,
+			"rule_alert": rule_alert,
+			"detection_source": "Rule",
+			"unique_dst_ports": stats["unique_dst_ports"],
+			"unique_dst_ips": stats["unique_dst_ips"],
+			"connection_attempt_count": stats["connection_attempt_count"],
+			"syn_only_count": stats["syn_only_count"],
+			"successful_connections": stats["successful_connections"],
+			"rejected_connections": stats["rejected_connections"],
+			"incomplete_connections": stats["incomplete_connections"],
+			"failed_connections": stats["failed_connections"],
+			"failed_connection_ratio": stats["failed_connection_ratio"]
+		})
+
+	return alerts

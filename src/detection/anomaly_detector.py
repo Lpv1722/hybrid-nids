@@ -27,13 +27,21 @@ FEATURES = [
 	"unique_dst_ports",
 	"unique_dst_ips",
 	"connection_count",
-	"syn_only_count"
+	"syn_only_count",
+	"successful_connections",
+	"rejected_connections",
+	"failed_connection_ratio"
 ]
 
 
 class AnomalyDetector:
 	def __init__(self, model_path=MODEL_PATH):
 		self.pipeline = joblib.load(model_path)
+		self.features = (
+			list(self.pipeline.feature_names_in_)
+			if hasattr(self.pipeline, "feature_names_in_")
+			else FEATURES
+		)
 
 	def detect(self, df):
 		df = df.copy()
@@ -41,7 +49,7 @@ class AnomalyDetector:
 		if df.empty:
 			return df
 
-		X = df[FEATURES].copy()
+		X = df[self.features].copy()
 
 		df["prediction"] = self.pipeline.predict(X)
 		df["anomaly_score"] = self.pipeline.decision_function(X)

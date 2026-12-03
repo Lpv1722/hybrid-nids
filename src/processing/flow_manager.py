@@ -1,6 +1,8 @@
 from scapy.layers.inet import IP, TCP, UDP
 from src.config import config
+from src.detection.rule_engine import detect_host_rules
 from src.processing.host_activity_tracker import HostActivityTracker
+
 
 class FlowManager:
 	def __init__(self, timeout=None):
@@ -10,14 +12,14 @@ class FlowManager:
 		)
 
 		self.flows = {}
-		self.host_stats = {}
+		self.completed_flows = []
 		self.window_size = config["flow"]["window_size"]
-		self.pending_flows = []
 		self.handshake_timeout = config["flow"]["handshake_timeout"]
-		
+
 		self.host_activity = HostActivityTracker(
 			window_size=self.window_size
 		)
+
 	def get_flow_key(self, packet):
 		ip = packet[IP]
 
@@ -38,6 +40,7 @@ class FlowManager:
 		]))
 
 		return endpoints, ip.proto
+
 	def create_flow(self, packet):
 		ip = packet[IP]
 		timestamp = float(packet.time)
@@ -77,8 +80,15 @@ class FlowManager:
 			"syn_seen": False,
 			"syn_ack_seen": False,
 			"handshake_completed": False,
-			"connection_rejected": False
+			"connection_rejected": False,
+			"initiator_ip": None,
+			"initiator_port": None,
+			"initiator_known": False,
+			"initial_syn_seq": None,
+			"attempt_id": None,
+			"_host_stats": None
 		}
+
 	def update_flow(self, flow, packet):
 		ip = packet[IP]
 		timestamp = float(packet.time)
@@ -145,22 +155,14 @@ class FlowManager:
 					and not flow["handshake_completed"]
 				):
 					flow["handshake_completed"] = True
-
-					window = int(flow["start_time"] // self.window_size)
-					key = (flow["src_ip"], window)
-
-					stats = self.host_stats.get(key)
-
-					if stats is not None:
-						if flow["handshake_timed_out"]:
-							stats["incomplete_connections"] -= 1
-							flow["handshake_timed_out"] = False
-
-						stats["successful_connections"] += 1
+					flow["handshake_timed_out"] = False
+					self.update_attempt_status(flow, "established")
 
 			if rst and not flow["handshake_completed"]:
 				if flow["syn_seen"]:
 					flow["connection_rejected"] = True
+					self.update_attempt_status(flow, "rejected")
+
 	def finalize_flow(self, flow):
 		duration = flow["end_time"] - flow["start_time"]
 
@@ -197,25 +199,58 @@ class FlowManager:
 		else:
 			flow["connection_status"] = "unknown"
 
-		window = int(flow["start_time"] // self.window_size)
-		key = (flow["src_ip"], window)
+		if flow["connection_status"] == "incomplete":
+			self.update_attempt_status(flow, "incomplete")
 
-		stats = self.host_stats.get(key)
+		elif flow["connection_status"] == "rejected":
+			self.update_attempt_status(flow, "rejected")
 
-		if stats is not None:
-			status = flow["connection_status"]
-
-			if status == "rejected":
-				if flow["handshake_timed_out"]:
-					stats["incomplete_connections"] -= 1
-
-				stats["rejected_connections"] += 1
-
-			elif status == "incomplete":
-				if not flow["handshake_timed_out"]:
-					stats["incomplete_connections"] += 1
+		elif flow["connection_status"] == "established":
+			self.update_attempt_status(flow, "established")
 
 		return flow
+
+	def _snapshot_active_flows(self, current_time=None):
+		stats_by_host = self.host_activity.get_all_host_stats()
+
+		for flow in self.flows.values():
+			in_window = (
+				current_time is None
+				or current_time - flow["end_time"] < self.window_size
+			)
+
+			if in_window or flow.get("_host_stats") is None:
+				stats = stats_by_host.get(flow["src_ip"])
+				if stats is not None:
+					flow["_host_stats"] = stats
+
+	def add_host_features(self, flow, stats=None):
+		snapshot = flow.pop("_host_stats", None)
+
+		if stats is None:
+			last_ts = self.host_activity.last_timestamp
+			in_window = (
+				last_ts is not None
+				and last_ts - flow["end_time"] < self.window_size
+			)
+
+			if in_window or snapshot is None:
+				stats = self.host_activity.get_host_stats(flow["src_ip"])
+			else:
+				stats = snapshot
+
+		flow["unique_dst_ports"] = stats["unique_dst_ports"]
+		flow["unique_dst_ips"] = stats["unique_dst_ips"]
+		flow["connection_count"] = stats["connection_attempt_count"]
+		flow["syn_only_count"] = stats["syn_only_count"]
+		flow["successful_connections"] = stats["successful_connections"]
+		flow["rejected_connections"] = stats["rejected_connections"]
+		flow["incomplete_connections"] = stats["incomplete_connections"]
+		flow["failed_connections"] = stats["failed_connections"]
+		flow["failed_connection_ratio"] = stats["failed_connection_ratio"]
+
+		return flow
+
 	def process_packet(self, packet):
 		if IP not in packet:
 			return
@@ -227,19 +262,38 @@ class FlowManager:
 			flow = self.flows[key]
 
 			if timestamp - flow["end_time"] > self.timeout:
-				self.pending_flows.append(self.finalize_flow(flow))
+				finalized = self.finalize_flow(flow)
+				self.add_host_features(finalized)
+				self.completed_flows.append(finalized)
 				del self.flows[key]
+
+		if key in self.flows and TCP in packet:
+			flow = self.flows[key]
+
+			flags = int(packet[TCP].flags)
+
+			syn = bool(flags & 0x02)
+			ack = bool(flags & 0x10)
+			rst = bool(flags & 0x04)
+
+			if syn and not ack and not rst:
+				if not self.is_syn_retransmission(flow, packet):
+					finalized = self.finalize_flow(flow)
+					self.add_host_features(finalized)
+					self.completed_flows.append(finalized)
+					del self.flows[key]
 
 		is_new_flow = key not in self.flows
 
 		if is_new_flow:
 			self.flows[key] = self.create_flow(packet)
 
+		self.update_initiator(self.flows[key], packet)
 		self.track_connection_attempt(packet, is_new_flow)
+		self.track_syn_packet(packet)
 
-		self.update_host_stats(packet, is_new_flow)
 		self.update_flow(self.flows[key], packet)
-		
+
 	def check_handshake_timeouts(self, current_time):
 		for flow in self.flows.values():
 			if (
@@ -251,129 +305,50 @@ class FlowManager:
 				and current_time - flow["syn_time"] >= self.handshake_timeout
 			):
 				flow["handshake_timed_out"] = True
+				self.update_attempt_status(flow, "incomplete")
 
-				window = int(flow["start_time"] // self.window_size)
-				key = (flow["src_ip"], window)
+	def evaluate_rules(self, current_time):
+		self.check_handshake_timeouts(current_time)
+		self._snapshot_active_flows(current_time)
+		return detect_host_rules(self.host_activity, current_time)
 
-				stats = self.host_stats.get(key)
-
-				if stats is not None:
-					stats["incomplete_connections"] += 1
 	def expire_flows(self, current_time):
 		self.check_handshake_timeouts(current_time)
-		
+		self._snapshot_active_flows(current_time)
+
+		ready_flows = list(self.completed_flows)
+		self.completed_flows.clear()
+
+		expiring = []
+
 		for key, flow in list(self.flows.items()):
 			if current_time - flow["end_time"] > self.timeout:
-				self.pending_flows.append(self.finalize_flow(flow))
+				expiring.append(self.finalize_flow(flow))
 				del self.flows[key]
 
-		ready_flows = self.collect_ready_flows(current_time)
+		self.host_activity.get_active_hosts(current_time)
 
-		self.cleanup_host_stats(current_time)
+		for flow in expiring:
+			ready_flows.append(self.add_host_features(flow))
 
 		return ready_flows
+
 	def flush_flows(self):
-		for flow in self.flows.values():
-			self.pending_flows.append(self.finalize_flow(flow))
+		ready_flows = list(self.completed_flows)
+		self.completed_flows.clear()
+
+		finalized = [
+			self.finalize_flow(flow)
+			for flow in self.flows.values()
+		]
 
 		self.flows.clear()
 
-		ready_flows = self.collect_ready_flows(0, force=True)
-
-		self.host_stats.clear()
-
-		return ready_flows
-	def update_host_stats(self, packet, is_new_flow):
-		ip = packet[IP]
-		timestamp = float(packet.time)
-
-		window = int(timestamp // self.window_size)
-		key = (ip.src, window)
-
-		if key not in self.host_stats:
-			self.host_stats[key] = {
-				"dst_ports": set(),
-				"dst_ips": set(),
-				"connection_count": 0,
-				"syn_only_count": 0,
-				"successful_connections": 0,
-				"rejected_connections": 0,
-				"incomplete_connections": 0
-			}
-
-		stats = self.host_stats[key]
-
-		if is_new_flow:
-			stats["connection_count"] += 1
-			stats["dst_ips"].add(ip.dst)
-
-			if TCP in packet:
-				stats["dst_ports"].add(packet[TCP].dport)
-			elif UDP in packet:
-				stats["dst_ports"].add(packet[UDP].dport)
-
-		if TCP in packet:
-			flags = int(packet[TCP].flags)
-
-			if flags & 0x02 and not flags & 0x10:
-				stats["syn_only_count"] += 1
-	def add_host_features(self, flow):
-		window = int(flow["start_time"] // self.window_size)
-		key = (flow["src_ip"], window)
-
-		stats = self.host_stats.get(key, {})
-
-		flow["unique_dst_ports"] = len(stats.get("dst_ports", set()))
-		flow["unique_dst_ips"] = len(stats.get("dst_ips", set()))
-		flow["connection_count"] = stats.get("connection_count", 0)
-		flow["syn_only_count"] = stats.get("syn_only_count", 0)
-
-		successful = stats.get("successful_connections", 0)
-		rejected = stats.get("rejected_connections", 0)
-		incomplete = stats.get("incomplete_connections", 0)
-
-		failed = rejected + incomplete
-		total = successful + failed
-
-		flow["successful_connections"] = successful
-		flow["rejected_connections"] = rejected
-		flow["incomplete_connections"] = incomplete
-		flow["failed_connections"] = failed
-
-		flow["failed_connection_ratio"] = (
-			failed / total if total > 0 else 0
-		)
-
-		return flow
-	def collect_ready_flows(self, current_time, force=False):
-		current_window = int(current_time // self.window_size)
-
-		ready_flows = []
-		pending_flows = []
-
-		for flow in self.pending_flows:
-			window = int(flow["start_time"] // self.window_size)
-
-			if window < current_window or force:
-				ready_flows.append(self.add_host_features(flow))
-			else:
-				pending_flows.append(flow)
-
-		self.pending_flows = pending_flows
+		for flow in finalized:
+			ready_flows.append(self.add_host_features(flow))
 
 		return ready_flows
-	def cleanup_host_stats(self, current_time):
-		current_window = int(current_time // self.window_size)
 
-		active_windows = {
-			(flow["src_ip"], int(flow["start_time"] // self.window_size))
-			for flow in list(self.flows.values()) + self.pending_flows
-		}
-
-		for key in list(self.host_stats):
-			if key[1] < current_window and key not in active_windows:
-				del self.host_stats[key]
-				
 	def track_connection_attempt(self, packet, is_new_flow):
 		if not is_new_flow or TCP not in packet:
 			return
@@ -390,9 +365,87 @@ class FlowManager:
 		ip = packet[IP]
 		tcp = packet[TCP]
 
-		self.host_activity.add_connection_attempt(
+		attempt_id = self.host_activity.add_connection_attempt(
 			src_ip=ip.src,
 			dst_ip=ip.dst,
 			dst_port=tcp.dport,
 			timestamp=float(packet.time)
+		)
+
+		flow_key = self.get_flow_key(packet)
+		self.flows[flow_key]["attempt_id"] = attempt_id
+
+	def track_syn_packet(self, packet):
+		if TCP not in packet:
+			return
+
+		flags = int(packet[TCP].flags)
+
+		syn = bool(flags & 0x02)
+		ack = bool(flags & 0x10)
+		rst = bool(flags & 0x04)
+
+		if not syn or ack or rst:
+			return
+
+		self.host_activity.add_syn_packet(
+			src_ip=packet[IP].src,
+			timestamp=float(packet.time)
+		)
+
+	def update_initiator(self, flow, packet):
+		if TCP not in packet:
+			return
+
+		flags = int(packet[TCP].flags)
+
+		syn = bool(flags & 0x02)
+		ack = bool(flags & 0x10)
+		rst = bool(flags & 0x04)
+
+		if flow["initiator_known"]:
+			return
+
+		if syn and not ack and not rst:
+			flow["initiator_ip"] = packet[IP].src
+			flow["initiator_port"] = packet[TCP].sport
+			flow["initiator_known"] = True
+			flow["initial_syn_seq"] = int(packet[TCP].seq)
+
+	def is_syn_retransmission(self, flow, packet):
+		if TCP not in packet:
+			return False
+
+		flags = int(packet[TCP].flags)
+
+		syn = bool(flags & 0x02)
+		ack = bool(flags & 0x10)
+		rst = bool(flags & 0x04)
+
+		if not syn or ack or rst:
+			return False
+
+		if not flow["initiator_known"]:
+			return False
+
+		same_source = (
+			packet[IP].src == flow["initiator_ip"]
+			and packet[TCP].sport == flow["initiator_port"]
+		)
+
+		same_sequence = (
+			flow["initial_syn_seq"] == int(packet[TCP].seq)
+		)
+
+		return same_source and same_sequence
+
+	def update_attempt_status(self, flow, status):
+		attempt_id = flow.get("attempt_id")
+
+		if attempt_id is None:
+			return False
+
+		return self.host_activity.update_connection_status(
+			attempt_id,
+			status
 		)

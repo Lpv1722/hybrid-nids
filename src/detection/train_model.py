@@ -1,61 +1,51 @@
-
-import pandas as pd
+import argparse
 import joblib
+import pandas as pd
 
 from pathlib import Path
 from sklearn.ensemble import IsolationForest
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 
+from src.detection.anomaly_detector import FEATURES
+
 DATA_PATH = Path("data/training_flows.csv")
 MODEL_PATH = Path("models/isolation_forest.joblib")
 
-FEATURES = [
-	"packet_count",
-	"total_bytes",
-	"duration",
-	"avg_packet_size",
-	"fwd_packets",
-	"bwd_packets",
-	"fwd_bytes",
-	"bwd_bytes",
-	"byte_ratio",
-	"syn_count",
-	"ack_count",
-	"fin_count",
-	"rst_count",
-	"unique_dst_ports",
-	"unique_dst_ips",
-	"connection_count",
-	"syn_only_count"
-]
 
-# Load training data
-df = pd.read_csv(DATA_PATH)
+def main():
+	parser = argparse.ArgumentParser()
+	parser.add_argument("--input", default=str(DATA_PATH))
+	parser.add_argument("--output", default=str(MODEL_PATH))
+	parser.add_argument("--contamination", type=float, default=0.03)
+	args = parser.parse_args()
 
-if df.empty:
-    raise ValueError("Training dataset is empty")
+	df = pd.read_csv(args.input)
 
-# Select features
-X = df[FEATURES].copy()
+	if df.empty:
+		raise ValueError("Training dataset is empty")
 
-# Create preprocessing and ML pipeline
-pipeline = Pipeline([
-    ("imputer", SimpleImputer(strategy="median")),
-    ("model", IsolationForest(
-        n_estimators=100,
-        contamination=0.03,
-        random_state=42
-    ))
-])
+	X = df[FEATURES].copy()
 
-# Train the model
-pipeline.fit(X)
+	pipeline = Pipeline([
+		("imputer", SimpleImputer(strategy="median")),
+		("model", IsolationForest(
+			n_estimators=100,
+			contamination=args.contamination,
+			random_state=42
+		))
+	])
 
-# Save model
-MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+	pipeline.fit(X)
 
-joblib.dump(pipeline, MODEL_PATH)
+	output_path = Path(args.output)
+	output_path.parent.mkdir(parents=True, exist_ok=True)
 
-print(f"Model trained on {len(X)} flows")
-print(f"Model saved to {MODEL_PATH}")
+	joblib.dump(pipeline, output_path)
+
+	print(f"Model trained on {len(X)} flows ({len(FEATURES)} features)")
+	print(f"Model saved to {output_path}")
+
+
+if __name__ == "__main__":
+	main()

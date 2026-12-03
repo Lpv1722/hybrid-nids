@@ -57,6 +57,7 @@ class TestHostActivityIntegration(unittest.TestCase):
 			stats["connection_attempt_count"], 1
 		)
 		self.assertEqual(stats["unique_dst_ports"], 1)
+		self.assertEqual(stats["syn_only_count"], 2)
 
 	def test_cross_window_scan(self):
 		manager = FlowManager(timeout=60)
@@ -115,6 +116,85 @@ class TestHostActivityIntegration(unittest.TestCase):
 		self.assertEqual(
 			stats["connection_attempt_count"], 0
 		)
+
+
+	def test_successful_connection_updates_tracker(self):
+		manager = FlowManager(timeout=60)
+
+		packets = [
+			self.make_packet(
+				"192.168.1.10", "192.168.1.20",
+				50000, 443, "S", 10
+			),
+			self.make_packet(
+				"192.168.1.20", "192.168.1.10",
+				443, 50000, "SA", 11
+			),
+			self.make_packet(
+				"192.168.1.10", "192.168.1.20",
+				50000, 443, "A", 12
+			)
+		]
+
+		for packet in packets:
+			manager.process_packet(packet)
+
+		stats = manager.host_activity.get_host_stats(
+			"192.168.1.10", 13
+		)
+
+		self.assertEqual(stats["connection_attempt_count"], 1)
+		self.assertEqual(stats["successful_connections"], 1)
+		self.assertEqual(stats["failed_connections"], 0)
+		self.assertEqual(stats["failed_connection_ratio"], 0.0)
+
+
+	def test_handshake_timeout_updates_tracker(self):
+		manager = FlowManager(timeout=60)
+
+		manager.process_packet(self.make_packet(
+			"192.168.1.10", "192.168.1.20",
+			50000, 443, "S", 10
+		))
+
+		manager.expire_flows(21)
+
+		stats = manager.host_activity.get_host_stats(
+			"192.168.1.10", 21
+		)
+
+		self.assertEqual(stats["incomplete_connections"], 1)
+		self.assertEqual(stats["failed_connections"], 1)
+		self.assertEqual(stats["failed_connection_ratio"], 1.0)
+
+	def test_delayed_handshake_updates_tracker(self):
+		manager = FlowManager(timeout=60)
+
+		manager.process_packet(self.make_packet(
+			"192.168.1.10", "192.168.1.20",
+			50000, 443, "S", 10
+		))
+
+		manager.expire_flows(21)
+
+		manager.process_packet(self.make_packet(
+			"192.168.1.20", "192.168.1.10",
+			443, 50000, "SA", 22
+		))
+
+		manager.process_packet(self.make_packet(
+			"192.168.1.10", "192.168.1.20",
+			50000, 443, "A", 23
+		))
+
+		stats = manager.host_activity.get_host_stats(
+			"192.168.1.10", 24
+		)
+
+		self.assertEqual(stats["successful_connections"], 1)
+		self.assertEqual(stats["incomplete_connections"], 0)
+		self.assertEqual(stats["failed_connections"], 0)
+		self.assertEqual(stats["failed_connection_ratio"], 0.0)
 
 
 if __name__ == "__main__":

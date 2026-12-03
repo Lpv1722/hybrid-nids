@@ -47,6 +47,12 @@ def main():
 		for module in modules:
 			command = [sys.executable, "-m", module]
 
+			if module == "src.processing.flow_extractor":
+				command.extend([
+					"--timeout", str(args.timeout),
+					"--alerts-output", "data/rule_alerts.csv"
+				])
+
 			if args.no_sql and module == "src.detection.anomaly_detector":
 				command.append("--no-sql")
 

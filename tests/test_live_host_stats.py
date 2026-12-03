@@ -60,7 +60,7 @@ class TestLiveHostStats(unittest.TestCase):
 
 		manager.expire_flows(21)
 
-		stats = manager.host_stats[("192.168.1.10", 0)]
+		stats = manager.host_activity.get_host_stats("192.168.1.10", 21)
 
 		self.assertEqual(stats["incomplete_connections"], 1)
 
