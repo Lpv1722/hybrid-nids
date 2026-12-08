@@ -70,14 +70,36 @@ python main.py --mode offline
 sudo venv/bin/python main.py --mode live --interface eth0
 ```
 
+### Web dashboard (Flask)
+
+```bash
+python main.py --mode web
+```
+
+To start/stop **real-time packet capture directly from the Live Monitor tab**, run with root privileges:
+
+```bash
+sudo venv/bin/python main.py --mode web
+```
+
+Open `http://127.0.0.1:5000` in your browser to view:
+- **Live Monitor**: Start/Stop real-time capture from the browser, 1-second packet-rate chart, active sliding-window hosts, and instant alerts (works even without PostgreSQL)
+- **Overview**: Anomaly & flow KPI cards, score distribution, and top sources/ports
+- **Flows & Anomalies**: Sliding-window rule alerts and searchable/filterable flow table
+- **Analyze PCAP**: On-demand `.pcap` upload and instant analysis
+- **Logs & Config**: Live alert logs (`logs/alerts.log`), PostgreSQL runs history, and active `config.yaml`
+
 ### Command-line arguments
 
 | Argument | Description | Default |
 |----------|-------------|---------|
-| `--mode` | Analysis mode (`offline` or `live`) | `offline` |
+| `--mode` | Analysis mode (`offline`, `live`, or `web`) | `offline` |
 | `--interface` | Network interface for live capture | None |
 | `--timeout` | Flow inactivity timeout in seconds | 60 |
 | `--no-sql` | Disable PostgreSQL storage | Disabled |
+| `--host` | Bind host for Flask web dashboard | `127.0.0.1` |
+| `--port` | Bind port for Flask web dashboard | `5000` |
+| `--debug` | Enable Flask debug mode | Disabled |
 | `--help` | Display available arguments | — |
 
 ## Database Setup

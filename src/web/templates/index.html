@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Hybrid NIDS — Security Dashboard</title>
+	<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+	<header class="topbar">
+		<div class="topbar-left">
+			<div class="brand">
+				<span class="brand-dot"></span>
+				<h1>Hybrid NIDS</h1>
+				<span class="version-pill">Flask Dashboard</span>
+			</div>
+			<nav class="tabs" aria-label="Dashboard sections">
+				<button class="tab active" data-tab="overview">Overview</button>
+				<button class="tab" data-tab="live">
+					<span id="live-tab-dot" class="live-dot"></span>Live Monitor
+				</button>
+				<button class="tab" data-tab="flows">Flows &amp; Anomalies</button>
+				<button class="tab" data-tab="analyze">Analyze PCAP</button>
+				<button class="tab" data-tab="system">Logs &amp; Config</button>
+			</nav>
+		</div>
+		<div class="topbar-right">
+			<div class="status-pills">
+				<span id="db-status" class="pill pill-muted">DB: checking...</span>
+				<span id="model-status" class="pill pill-muted">ML: checking...</span>
+			</div>
+			<select id="source-select" class="control-select" title="Data source">
+				<option value="auto">Source: Auto</option>
+				<option value="csv">Source: Offline CSV</option>
+				<option value="postgres">Source: PostgreSQL</option>
+			</select>
+			<select id="run-select" class="control-select hidden" title="PostgreSQL analysis run">
+				<option value="">All Runs</option>
+			</select>
+			<label class="toggle-label" title="Auto-refresh every 5 seconds">
+				<input type="checkbox" id="auto-refresh">
+				<span>Auto 5s</span>
+			</label>
+			<button id="refresh-btn" class="btn btn-secondary">Refresh</button>
+		</div>
+	</header>
+
+	<main class="container">
+		<!-- OVERVIEW TAB -->
+		<section id="tab-overview" class="tab-panel active">
+			<div class="kpi-grid">
+				<div class="card kpi-card">
+					<div class="kpi-label">Total Flows</div>
+					<div id="kpi-total" class="kpi-value">—</div>
+					<div id="kpi-source" class="kpi-sub">Source: —</div>
+				</div>
+				<div class="card kpi-card kpi-danger">
+					<div class="kpi-label">Anomalous Flows</div>
+					<div id="kpi-anomalies" class="kpi-value">—</div>
+					<div id="kpi-rate" class="kpi-sub">Anomaly rate: —</div>
+				</div>
+				<div class="card kpi-card kpi-warn">
+					<div class="kpi-label">Sliding-Window Rule Alerts</div>
+					<div id="kpi-rule-alerts" class="kpi-value">—</div>
+					<div class="kpi-sub">Port Scan / Host Scan / SYN Flood</div>
+				</div>
+				<div class="card kpi-card kpi-ok">
+					<div class="kpi-label">Normal Flows</div>
+					<div id="kpi-normal" class="kpi-value">—</div>
+					<div id="kpi-ips" class="kpi-sub">Unique IPs: —</div>
+				</div>
+			</div>
+
+			<div class="charts-grid">
+				<div class="card">
+					<div class="card-header">
+						<h2>Detection Source Breakdown</h2>
+						<span id="pcap-count" class="muted"></span>
+					</div>
+					<div id="breakdown-bars" class="bar-list"></div>
+					<div class="divider"></div>
+					<div class="sub-header">Protocols</div>
+					<div id="protocol-pills" class="protocol-pills"></div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Anomaly Score Distribution</h2>
+						<span class="muted">Lower (&lt; 0) = more anomalous</span>
+					</div>
+					<div id="score-histogram" class="histogram-box"></div>
+				</div>
+			</div>
+
+			<div class="charts-grid">
+				<div class="card">
+					<div class="card-header">
+						<h2>Top Anomalous Source IPs</h2>
+					</div>
+					<div id="top-sources" class="bar-list"></div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Top Destination Ports</h2>
+					</div>
+					<div id="top-ports" class="bar-list"></div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-header">
+					<h2>Sliding-Window Rule Alerts</h2>
+					<span id="alerts-badge" class="pill pill-muted">0 alerts</span>
+				</div>
+				<div class="table-wrap">
+					<table class="data-table">
+						<thead>
+							<tr>
+								<th>Rule Alert</th>
+								<th>Source IP</th>
+								<th>Unique Ports</th>
+								<th>Unique IPs</th>
+								<th>SYN Count</th>
+								<th>Failed Ratio</th>
+								<th>PCAP / Context</th>
+							</tr>
+						</thead>
+						<tbody id="alerts-tbody">
+							<tr><td colspan="7" class="empty-cell">Loading alerts...</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</section>
+
+		<!-- LIVE MONITOR TAB -->
+		<section id="tab-live" class="tab-panel">
+			<div class="card">
+				<div class="card-header">
+					<h2>Real-Time Traffic Capture</h2>
+					<span id="live-badge" class="pill pill-muted">STOPPED</span>
+				</div>
+				<div id="live-perm-banner" class="notice-banner hidden">
+					Raw packet sniffing requires root privileges. To start capture from the web UI, launch the server with:
+					<code class="mono">sudo venv/bin/python main.py --mode web</code>
+				</div>
+				<div id="live-error-banner" class="upload-status error hidden"></div>
+				<div class="live-controls">
+					<label class="field-group">
+						<span class="muted">Interface</span>
+						<select id="live-iface" class="control-select"></select>
+					</label>
+					<label class="field-group">
+						<span class="muted">Idle Timeout (s)</span>
+						<input id="live-timeout" type="number" min="5" max="600" value="60" class="control-select control-num">
+					</label>
+					<label class="toggle-label">
+						<input type="checkbox" id="live-use-sql">
+						<span>Save to PostgreSQL</span>
+					</label>
+					<div class="live-actions">
+						<button id="live-start-btn" class="btn btn-ok">Start Live Capture</button>
+						<button id="live-stop-btn" class="btn btn-danger" disabled>Stop</button>
+						<button id="live-clear-btn" class="btn btn-secondary">Clear</button>
+					</div>
+				</div>
+			</div>
+
+			<div class="kpi-grid">
+				<div class="card kpi-card">
+					<div class="kpi-label">Capture Status</div>
+					<div id="live-kpi-state" class="kpi-value">STOPPED</div>
+					<div id="live-kpi-meta" class="kpi-sub">Interface: — | Uptime: 0s</div>
+				</div>
+				<div class="card kpi-card kpi-ok">
+					<div class="kpi-label">Packets / sec</div>
+					<div id="live-kpi-pps" class="kpi-value">0</div>
+					<div id="live-kpi-bytes" class="kpi-sub">Total: 0 pkts | 0 B/s</div>
+				</div>
+				<div class="card kpi-card">
+					<div class="kpi-label">Active Flows</div>
+					<div id="live-kpi-flows" class="kpi-value">0</div>
+					<div id="live-kpi-completed" class="kpi-sub">Completed: 0 flows</div>
+				</div>
+				<div class="card kpi-card kpi-danger">
+					<div class="kpi-label">Live Alerts</div>
+					<div id="live-kpi-alerts" class="kpi-value">0</div>
+					<div id="live-kpi-ml" class="kpi-sub">Rule: 0 | ML Anomalies: 0</div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-header">
+					<h2>Live Packet Rate (Last 60 Seconds)</h2>
+					<span class="muted">Updates every 1s while running (red bar = alert fired)</span>
+				</div>
+				<div id="live-traffic-chart" class="histogram-box">
+					<div class="muted">Start live capture to view real-time traffic</div>
+				</div>
+			</div>
+
+			<div class="charts-grid">
+				<div class="card">
+					<div class="card-header">
+						<h2>Live Alerts Feed</h2>
+						<span id="live-alerts-count" class="pill pill-muted">0</span>
+					</div>
+					<div class="table-wrap">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Time</th>
+									<th>Alert</th>
+									<th>Source IP</th>
+									<th>Details</th>
+								</tr>
+							</thead>
+							<tbody id="live-alerts-tbody">
+								<tr><td colspan="4" class="empty-cell">No live alerts yet</td></tr>
+							</tbody>
+						</table>
+					</div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Active Hosts (60s Sliding Window)</h2>
+						<span id="live-hosts-count" class="pill pill-muted">0 hosts</span>
+					</div>
+					<div class="table-wrap">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Source IP</th>
+									<th>Attempts</th>
+									<th>Ports</th>
+									<th>IPs</th>
+									<th>SYN</th>
+									<th>Failed %</th>
+								</tr>
+							</thead>
+							<tbody id="live-hosts-tbody">
+								<tr><td colspan="6" class="empty-cell">No active hosts in sliding window</td></tr>
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-header">
+					<h2>Recent Completed Live Flows</h2>
+				</div>
+				<div class="table-wrap">
+					<table class="data-table">
+						<thead>
+							<tr>
+								<th>Source</th>
+								<th>Destination</th>
+								<th>Packets</th>
+								<th>Bytes</th>
+								<th>Score</th>
+								<th>Status</th>
+								<th>Detector</th>
+								<th>Rule Alert</th>
+							</tr>
+						</thead>
+						<tbody id="live-flows-tbody">
+							<tr><td colspan="8" class="empty-cell">No completed live flows yet</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</section>
+
+		<!-- FLOWS TAB -->
+		<section id="tab-flows" class="tab-panel">
+			<div class="card">
+				<div class="filters-bar">
+					<input id="filter-search" type="search" class="control-input" placeholder="Search IP, port, rule, PCAP...">
+					<select id="filter-status" class="control-select">
+						<option value="all">Status: All</option>
+						<option value="Anomaly" selected>Status: Anomaly</option>
+						<option value="Normal">Status: Normal</option>
+					</select>
+					<select id="filter-source" class="control-select">
+						<option value="all">Detector: All</option>
+						<option value="ML">ML</option>
+						<option value="Rule">Rule</option>
+						<option value="ML + Rule">ML + Rule</option>
+						<option value="None">None</option>
+					</select>
+					<select id="filter-sort" class="control-select">
+						<option value="anomaly_score:asc">Sort: Most Anomalous</option>
+						<option value="total_bytes:desc">Sort: Bytes (High-Low)</option>
+						<option value="packet_count:desc">Sort: Packets (High-Low)</option>
+						<option value="syn_only_count:desc">Sort: SYN Count (High-Low)</option>
+						<option value="failed_connection_ratio:desc">Sort: Failed Ratio (High-Low)</option>
+					</select>
+					<button id="apply-filters-btn" class="btn btn-primary">Filter</button>
+				</div>
+
+				<div class="table-wrap">
+					<table class="data-table">
+						<thead>
+							<tr>
+								<th>Source</th>
+								<th>Destination</th>
+								<th>Proto</th>
+								<th>Packets</th>
+								<th>Bytes</th>
+								<th>Duration</th>
+								<th>Score</th>
+								<th>Status</th>
+								<th>Detector</th>
+								<th>Rule Alert</th>
+							</tr>
+						</thead>
+						<tbody id="flows-tbody">
+							<tr><td colspan="10" class="empty-cell">Loading flows...</td></tr>
+						</tbody>
+					</table>
+				</div>
+
+				<div class="pagination-bar">
+					<span id="flows-meta" class="muted">0 flows</span>
+					<div class="pagination-controls">
+						<button id="prev-page" class="btn btn-secondary">Prev</button>
+						<span id="page-indicator" class="mono">Page 1 / 1</span>
+						<button id="next-page" class="btn btn-secondary">Next</button>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<!-- ANALYZE PCAP TAB -->
+		<section id="tab-analyze" class="tab-panel">
+			<div class="card">
+				<div class="card-header">
+					<h2>On-Demand PCAP Analysis</h2>
+					<span class="muted">Max file size: {{ max_upload_mb }} MB (.pcap / .pcapng)</span>
+				</div>
+				<form id="upload-form" class="upload-zone">
+					<input id="pcap-file" type="file" accept=".pcap,.pcapng" required>
+					<div class="upload-copy">
+						<strong>Drop a PCAP file here or choose a file</strong>
+						<span>Runs sliding-window rule checks + 20-feature Isolation Forest instantly</span>
+					</div>
+					<button id="analyze-btn" type="submit" class="btn btn-primary">Analyze PCAP</button>
+				</form>
+				<div id="upload-status" class="upload-status hidden"></div>
+			</div>
+
+			<div id="upload-results" class="hidden">
+				<div class="kpi-grid">
+					<div class="card kpi-card">
+						<div class="kpi-label">Uploaded File</div>
+						<div id="up-filename" class="kpi-value kpi-value-sm">—</div>
+						<div id="up-total" class="kpi-sub">Flows: —</div>
+					</div>
+					<div class="card kpi-card kpi-danger">
+						<div class="kpi-label">Anomalous Flows</div>
+						<div id="up-anomalies" class="kpi-value">—</div>
+						<div id="up-rate" class="kpi-sub">Anomaly rate: —</div>
+					</div>
+					<div class="card kpi-card kpi-warn">
+						<div class="kpi-label">Sliding-Window Rule Alerts</div>
+						<div id="up-rule-alerts" class="kpi-value">—</div>
+						<div class="kpi-sub">Real-time host-level detections</div>
+					</div>
+					<div class="card kpi-card kpi-ok">
+						<div class="kpi-label">Normal Flows</div>
+						<div id="up-normal" class="kpi-value">—</div>
+						<div class="kpi-sub">Benign traffic</div>
+					</div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Detected Rule Alerts</h2>
+					</div>
+					<div class="table-wrap">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Rule Alert</th>
+									<th>Source IP</th>
+									<th>Unique Ports</th>
+									<th>Unique IPs</th>
+									<th>SYN Count</th>
+									<th>Failed Ratio</th>
+								</tr>
+							</thead>
+							<tbody id="up-alerts-tbody"></tbody>
+						</table>
+					</div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Top Detected Flows (up to 50)</h2>
+					</div>
+					<div class="table-wrap">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Source</th>
+									<th>Destination</th>
+									<th>Packets</th>
+									<th>Bytes</th>
+									<th>Score</th>
+									<th>Status</th>
+									<th>Detector</th>
+									<th>Rule Alert</th>
+								</tr>
+							</thead>
+							<tbody id="up-flows-tbody"></tbody>
+						</table>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<!-- LOGS & CONFIG TAB -->
+		<section id="tab-system" class="tab-panel">
+			<div class="charts-grid">
+				<div class="card">
+					<div class="card-header">
+						<h2>Live Alert Log (logs/alerts.log)</h2>
+						<button id="refresh-logs-btn" class="btn btn-secondary">Reload Logs</button>
+					</div>
+					<pre id="logs-box" class="logs-box">Loading logs...</pre>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Active Configuration (config.yaml)</h2>
+					</div>
+					<div id="config-grid" class="config-grid"></div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-header">
+					<h2>PostgreSQL Analysis Runs</h2>
+					<span id="runs-status" class="muted"></span>
+				</div>
+				<div class="table-wrap">
+					<table class="data-table">
+						<thead>
+							<tr>
+								<th>Run ID</th>
+								<th>Mode</th>
+								<th>Started At</th>
+								<th>Flows</th>
+								<th>Alerts</th>
+								<th>Action</th>
+							</tr>
+						</thead>
+						<tbody id="runs-tbody">
+							<tr><td colspan="6" class="empty-cell">Checking PostgreSQL...</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -10,9 +10,11 @@ def main():
 		description="Hybrid Network Intrusion Detection System"
 	)
 
+	web_cfg = config.get("web", {})
+
 	parser.add_argument(
 		"--mode",
-		choices=["offline", "live"],
+		choices=["offline", "live", "web"],
 		default="offline"
 	)
 
@@ -31,6 +33,25 @@ def main():
 		"--no-sql",
 		action="store_true",
 		help="Disable PostgreSQL storage"
+	)
+
+	parser.add_argument(
+		"--host",
+		default=web_cfg.get("host", "127.0.0.1"),
+		help="Host address for web dashboard"
+	)
+
+	parser.add_argument(
+		"--port",
+		type=int,
+		default=web_cfg.get("port", 5000),
+		help="Port for web dashboard"
+	)
+
+	parser.add_argument(
+		"--debug",
+		action="store_true",
+		help="Enable Flask debug mode"
 	)
 
 	args = parser.parse_args()
@@ -76,6 +97,20 @@ def main():
 
 		if args.no_sql:
 			command.append("--no-sql")
+
+		subprocess.run(command, check=True)
+
+	elif args.mode == "web":
+		command = [
+			sys.executable,
+			"-m",
+			"src.web.app",
+			"--host", args.host,
+			"--port", str(args.port)
+		]
+
+		if args.debug:
+			command.append("--debug")
 
 		subprocess.run(command, check=True)
 

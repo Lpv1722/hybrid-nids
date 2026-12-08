@@ -23,3 +23,8 @@ logging:
 
 database:
   retry_interval: 10
+
+web:
+  host: 127.0.0.1
+  port: 5000
+  max_upload_mb: 50
