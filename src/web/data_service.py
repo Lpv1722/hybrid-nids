@@ -1,5 +1,6 @@
 import math
 import os
+import subprocess
 from collections import deque
 from pathlib import Path
 
@@ -8,7 +9,11 @@ import pandas as pd
 import psycopg
 
 from src.config import config
-from src.database.database import get_connection
+from src.database.database import (
+	create_analysis_run,
+	get_connection,
+	save_flows
+)
 from src.detection.anomaly_detector import AnomalyDetector, MODEL_PATH
 from src.processing.flow_extractor import extract_pcap
 
@@ -141,7 +146,7 @@ class NIDSDataService:
 			"rule_alerts_available": alerts_ok,
 			"model_available": model_ok,
 			"log_available": self.log_path.exists(),
-			"default_source": "csv" if csv_ok else ("postgres" if db_ok else "none")
+			"default_source": "postgres" if db_ok else ("csv" if csv_ok else "none")
 		}
 
 	def _load_csv_flows(self):
@@ -175,6 +180,8 @@ class NIDSDataService:
 			SELECT
 				nf.id,
 				nf.run_id,
+				ar.mode AS run_mode,
+				TO_CHAR(ar.started_at, 'MM-DD HH24:MI') AS run_started_label,
 				HOST(nf.src_ip) AS src_ip,
 				HOST(nf.dst_ip) AS dst_ip,
 				nf.src_port,
@@ -186,8 +193,10 @@ class NIDSDataService:
 				nf.anomaly_score,
 				nf.status,
 				COALESCE(a.detection_source, 'None') AS detection_source,
-				COALESCE(a.rule_alert, '') AS rule_alert
+				COALESCE(a.rule_alert, '') AS rule_alert,
+				EXTRACT(EPOCH FROM COALESCE(a.created_at, ar.started_at)) AS start_time
 			FROM network_flows nf
+			LEFT JOIN analysis_runs ar ON ar.id = nf.run_id
 			LEFT JOIN alerts a ON a.flow_id = nf.id
 		"""
 		params = []
@@ -221,14 +230,14 @@ class NIDSDataService:
 			df = self._load_csv_flows()
 			return df, "csv"
 
-		# auto mode: prefer CSV if available, fallback to PostgreSQL
-		df = self._load_csv_flows()
-		if not df.empty:
-			return df, "csv"
-
+		# auto mode: prefer PostgreSQL if connected and has data, fallback to CSV
 		df = self._load_postgres_flows()
 		if not df.empty:
 			return df, "postgres"
+
+		df = self._load_csv_flows()
+		if not df.empty:
+			return df, "csv"
 
 		return pd.DataFrame(), "none"
 
@@ -236,14 +245,24 @@ class NIDSDataService:
 		if source == "postgres" or run_id is not None:
 			return self._get_postgres_alerts(run_id=run_id), "postgres"
 
+		if source == "csv":
+			if self.rule_alerts_path.exists():
+				df = pd.read_csv(self.rule_alerts_path)
+				return (_df_to_records(df) if not df.empty else []), "csv"
+			return [], "csv"
+
+		# auto mode: prefer PostgreSQL when connected and populated
+		if self.is_db_available():
+			pg_flows = self._load_postgres_flows()
+			pg_alerts = self._get_postgres_alerts()
+			if not pg_flows.empty or pg_alerts:
+				return pg_alerts, "postgres"
+
 		if self.rule_alerts_path.exists():
 			df = pd.read_csv(self.rule_alerts_path)
 			if not df.empty:
 				return _df_to_records(df), "csv"
 			return [], "csv"
-
-		if source == "auto" and self.is_db_available():
-			return self._get_postgres_alerts(), "postgres"
 
 		return [], "none"
 
@@ -319,6 +338,130 @@ class NIDSDataService:
 		except (psycopg.Error, KeyError, OSError):
 			return {"available": False, "runs": []}
 
+	def get_db_stats(self):
+		if not self.is_db_available():
+			return {
+				"connected": False,
+				"database": "nids_db",
+				"runs": 0,
+				"flows": 0,
+				"alerts": 0,
+				"size": "—"
+			}
+
+		try:
+			with get_connection() as conn:
+				with conn.cursor() as cur:
+					cur.execute(
+						"""
+						SELECT
+							(SELECT COUNT(*) FROM analysis_runs),
+							(SELECT COUNT(*) FROM network_flows),
+							(SELECT COUNT(*) FROM alerts),
+							pg_size_pretty(pg_database_size(current_database()))
+						"""
+					)
+					runs, flows, alerts, size = cur.fetchone()
+
+			return {
+				"connected": True,
+				"database": "nids_db",
+				"runs": int(runs),
+				"flows": int(flows),
+				"alerts": int(alerts),
+				"size": str(size)
+			}
+		except (psycopg.Error, KeyError, OSError):
+			return {
+				"connected": False,
+				"database": "nids_db",
+				"runs": 0,
+				"flows": 0,
+				"alerts": 0,
+				"size": "—"
+			}
+
+	def delete_run(self, run_id):
+		if not self.is_db_available():
+			raise RuntimeError("PostgreSQL is not connected")
+
+		rid = int(run_id)
+		with get_connection() as conn:
+			with conn.cursor() as cur:
+				cur.execute(
+					"""
+					DELETE FROM alerts
+					WHERE flow_id IN (
+						SELECT id FROM network_flows WHERE run_id = %s
+					)
+					""",
+					(rid,)
+				)
+				deleted_alerts = cur.rowcount
+
+				cur.execute(
+					"DELETE FROM network_flows WHERE run_id = %s",
+					(rid,)
+				)
+				deleted_flows = cur.rowcount
+
+				cur.execute(
+					"DELETE FROM analysis_runs WHERE id = %s",
+					(rid,)
+				)
+				deleted_runs = cur.rowcount
+
+		return {
+			"deleted_run_id": rid,
+			"deleted_runs": int(deleted_runs),
+			"deleted_flows": int(deleted_flows),
+			"deleted_alerts": int(deleted_alerts)
+		}
+
+	def clear_database(self):
+		if not self.is_db_available():
+			raise RuntimeError("PostgreSQL is not connected")
+
+		with get_connection() as conn:
+			with conn.cursor() as cur:
+				cur.execute(
+					"TRUNCATE TABLE alerts, network_flows, analysis_runs RESTART IDENTITY CASCADE"
+				)
+
+		return {"cleared": True}
+
+	def control_database(self, action):
+		if action == "start":
+			cmd = ["docker", "compose", "up", "-d"]
+		elif action == "stop":
+			cmd = ["docker", "compose", "stop"]
+		else:
+			raise ValueError(f"Unsupported database action: {action}")
+
+		try:
+			proc = subprocess.run(
+				cmd,
+				cwd=str(ROOT_DIR),
+				capture_output=True,
+				text=True,
+				timeout=30,
+				check=False
+			)
+		except FileNotFoundError as e:
+			raise RuntimeError("Docker CLI is not installed") from e
+		except subprocess.TimeoutExpired as e:
+			raise RuntimeError("Docker command timed out") from e
+
+		if proc.returncode != 0:
+			detail = (proc.stderr or proc.stdout or "Unknown docker error").strip()
+			raise RuntimeError(detail)
+
+		return {
+			"action": action,
+			"output": (proc.stdout or proc.stderr).strip(),
+			"stats": self.get_db_stats()
+		}
+
 	def summarize_dataframe(self, df, rule_alerts=None, source_used="csv"):
 		rule_alerts = rule_alerts or []
 
@@ -340,6 +483,11 @@ class NIDSDataService:
 					"ML + Rule": 0
 				},
 				"protocol_breakdown": {},
+				"connection_status_breakdown": {},
+				"timeline_mode": "time",
+				"timeline_title": "Traffic & Anomalies Timeline",
+				"timeline": [],
+				"scatter_points": [],
 				"top_anomalous_sources": [],
 				"top_dst_ports": [],
 				"score_histogram": []
@@ -364,6 +512,142 @@ class NIDSDataService:
 			for proto, cnt in df["protocol"].value_counts().items():
 				label = PROTO_NAMES.get(int(proto), f"Proto {int(proto)}")
 				protocol_breakdown[label] = int(cnt)
+
+		connection_status_breakdown = {}
+		if "connection_status" in df.columns:
+			for st, cnt in df["connection_status"].fillna("unknown").value_counts().items():
+				connection_status_breakdown[str(st)] = int(cnt)
+
+		timeline_mode = "time"
+		timeline_title = "Traffic & Anomalies Timeline"
+		timeline = []
+
+		if (
+			source_used == "postgres"
+			and "run_id" in df.columns
+			and df["run_id"].dropna().nunique() > 1
+		):
+			timeline_mode = "runs"
+			timeline_title = "Analysis Runs Breakdown (click a bar to inspect)"
+			grouped = df.groupby("run_id", sort=True)
+			for rid, group in grouped:
+				tot = int(len(group))
+				anm = int((group["status"] == "Anomaly").sum())
+				mode = str(group["run_mode"].iloc[0]) if "run_mode" in group.columns else ""
+				started = (
+					str(group["run_started_label"].iloc[0])
+					if "run_started_label" in group.columns
+					else ""
+				)
+				sub = " · ".join(p for p in (started, mode) if p and p != "None")
+				timeline.append({
+					"label": f"Run #{int(rid)}",
+					"sublabel": sub,
+					"normal": tot - anm,
+					"anomalous": anm,
+					"total": tot,
+					"run_id": int(rid)
+				})
+		elif "start_time" in df.columns:
+			valid_t = df.dropna(subset=["start_time"]).copy()
+			if not valid_t.empty:
+				if "pcap_file" in valid_t.columns and valid_t["pcap_file"].nunique() > 1:
+					pcap_mins = valid_t.groupby("pcap_file")["start_time"].transform("min")
+					rel_times = (valid_t["start_time"] - pcap_mins).to_numpy(dtype=float)
+				else:
+					raw_times = valid_t["start_time"].to_numpy(dtype=float)
+					rel_times = raw_times - float(raw_times.min())
+
+				t_min, t_max = float(rel_times.min()), float(rel_times.max())
+				n_bins = 24
+				if t_max > t_min:
+					edges = np.linspace(t_min, t_max, n_bins + 1)
+					is_anom = (valid_t["status"] == "Anomaly").to_numpy()
+					total_counts, _ = np.histogram(rel_times, bins=edges)
+					anom_counts, _ = np.histogram(rel_times[is_anom], bins=edges)
+
+					non_empty = int(np.count_nonzero(total_counts))
+					if non_empty <= 4 and len(valid_t) >= 8:
+						# Sparse multi-hour gaps: bucket by chronological flow order instead
+						timeline_mode = "sequence"
+						timeline_title = "Flow Activity Breakdown (Chronological)"
+						ordered = valid_t.sort_values("start_time")
+						anom_flags = (ordered["status"] == "Anomaly").to_numpy()
+						chunks = np.array_split(anom_flags, min(16, len(anom_flags)))
+						offset = 0
+						for chunk in chunks:
+							tot = int(len(chunk))
+							anm = int(chunk.sum())
+							timeline.append({
+								"label": f"#{offset + 1}-{offset + tot}",
+								"sublabel": "",
+								"normal": tot - anm,
+								"anomalous": anm,
+								"total": tot
+							})
+							offset += tot
+					else:
+						for idx in range(n_bins):
+							tot = int(total_counts[idx])
+							anm = int(anom_counts[idx])
+							rel_sec = int(edges[idx] - t_min)
+							if rel_sec >= 3600:
+								label = f"{rel_sec // 3600}h{(rel_sec % 3600) // 60:02d}m"
+							elif rel_sec >= 60:
+								label = f"{rel_sec // 60}m{rel_sec % 60:02d}s"
+							else:
+								label = f"{rel_sec}s"
+							timeline.append({
+								"label": label,
+								"sublabel": "",
+								"normal": tot - anm,
+								"anomalous": anm,
+								"total": tot
+							})
+				else:
+					timeline_mode = "sequence"
+					timeline_title = "Flow Activity Breakdown (Run Sequence)"
+					ordered = valid_t.sort_values("id") if "id" in valid_t.columns else valid_t
+					anom_flags = (ordered["status"] == "Anomaly").to_numpy()
+					n_bins = min(16, max(1, len(anom_flags)))
+					chunks = np.array_split(anom_flags, n_bins)
+					offset = 0
+					for chunk in chunks:
+						tot = int(len(chunk))
+						anm = int(chunk.sum())
+						timeline.append({
+							"label": f"#{offset + 1}-{offset + tot}",
+							"sublabel": "",
+							"normal": tot - anm,
+							"anomalous": anm,
+							"total": tot
+						})
+						offset += tot
+
+		scatter_points = []
+		if "anomaly_score" in df.columns and "total_bytes" in df.columns:
+			anom_sample = anomalies.head(150)
+			normal_df = df[df["status"] != "Anomaly"]
+			if len(normal_df) > 120:
+				normal_sample = normal_df.sample(n=120, random_state=42)
+			else:
+				normal_sample = normal_df
+			sampled = pd.concat([normal_sample, anom_sample], ignore_index=True)
+			for row in sampled.to_dict(orient="records"):
+				score = _clean_value(row.get("anomaly_score"))
+				nbytes = _clean_value(row.get("total_bytes"))
+				if score is None or nbytes is None:
+					continue
+				scatter_points.append({
+					"score": score,
+					"bytes": nbytes,
+					"packets": _clean_value(row.get("packet_count")) or 0,
+					"status": str(row.get("status", "Normal")),
+					"detection_source": str(row.get("detection_source", "None")),
+					"src_ip": str(row.get("src_ip", "")),
+					"dst_ip": str(row.get("dst_ip", "")),
+					"dst_port": _clean_value(row.get("dst_port")) or 0
+				})
 
 		top_sources = []
 		if not anomalies.empty and "src_ip" in anomalies.columns:
@@ -406,24 +690,49 @@ class NIDSDataService:
 			"pcap_files": pcap_files,
 			"detection_breakdown": detection_breakdown,
 			"protocol_breakdown": protocol_breakdown,
+			"connection_status_breakdown": connection_status_breakdown,
+			"timeline_mode": timeline_mode,
+			"timeline_title": timeline_title,
+			"timeline": timeline,
+			"scatter_points": scatter_points,
 			"top_anomalous_sources": top_sources,
 			"top_dst_ports": top_ports,
 			"score_histogram": histogram
 		}
 
-	def get_summary(self, source="auto", run_id=None):
+	def get_summary(self, source="auto", run_id=None, pcap_file=None):
 		df, source_used = self.load_flows_df(source=source, run_id=run_id)
-		rule_alerts, _ = self.get_rule_alerts(source=source, run_id=run_id)
-		return self.summarize_dataframe(
+		all_pcaps = (
+			sorted(str(x) for x in df["pcap_file"].dropna().unique().tolist())
+			if "pcap_file" in df.columns and not df.empty
+			else []
+		)
+		if pcap_file and "pcap_file" in df.columns:
+			df = df[df["pcap_file"] == pcap_file]
+
+		rule_alerts, _ = self.get_rule_alerts(
+			source=source_used if source_used in ("csv", "postgres") else source,
+			run_id=run_id
+		)
+		if pcap_file:
+			rule_alerts = [
+				a for a in rule_alerts
+				if a.get("pcap_file") == pcap_file
+			]
+
+		summary = self.summarize_dataframe(
 			df,
 			rule_alerts=rule_alerts,
 			source_used=source_used
 		)
+		summary["available_pcaps"] = all_pcaps
+		return summary
 
 	def get_flows(
 		self,
 		source="auto",
 		run_id=None,
+		pcap_file=None,
 		status=None,
 		detection_source=None,
 		search=None,
@@ -445,6 +754,9 @@ class NIDSDataService:
 			}
 
 		filtered = df
+
+		if pcap_file and "pcap_file" in filtered.columns:
+			filtered = filtered[filtered["pcap_file"] == pcap_file]
 
 		if status and status != "all":
 			filtered = filtered[filtered["status"] == status]
@@ -503,7 +815,7 @@ class NIDSDataService:
 
 		return list(reversed(lines))
 
-	def analyze_pcap_file(self, pcap_path, filename=None):
+	def analyze_pcap_file(self, pcap_path, filename=None, save_to_db=False):
 		flows, rule_alerts = extract_pcap(pcap_path)
 
 		if not flows:
@@ -517,6 +829,21 @@ class NIDSDataService:
 
 		detector = self.get_detector()
 		results = detector.detect(df)
+
+		saved_to_db = False
+		run_id = None
+		db_error = None
+
+		if save_to_db:
+			if not self.is_db_available():
+				db_error = "PostgreSQL is offline; results were not saved to database."
+			else:
+				try:
+					run_id = create_analysis_run("upload")
+					save_flows(results, run_id)
+					saved_to_db = True
+				except (psycopg.Error, KeyError, OSError) as e:
+					db_error = f"Database save failed: {e}"
 
 		summary = self.summarize_dataframe(
 			results,
@@ -540,6 +867,9 @@ class NIDSDataService:
 
 		return {
 			"filename": filename or Path(pcap_path).name,
+			"saved_to_db": saved_to_db,
+			"run_id": run_id,
+			"db_error": db_error,
 			"summary": summary,
 			"rule_alerts": clean_alerts,
 			"flows": top_flows

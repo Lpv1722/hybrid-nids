@@ -72,11 +72,19 @@ sudo venv/bin/python main.py --mode live --interface eth0
 
 ### Web dashboard (Flask)
 
+Quick start (starts Docker/PostgreSQL + waits until healthy + launches Flask with Live Monitor privileges):
+
 ```bash
-python main.py --mode web
+./start.sh
 ```
 
-To start/stop **real-time packet capture directly from the Live Monitor tab**, run with root privileges:
+Stop PostgreSQL when finished:
+
+```bash
+./start.sh --stop
+```
+
+Or launch Flask manually:
 
 ```bash
 sudo venv/bin/python main.py --mode web

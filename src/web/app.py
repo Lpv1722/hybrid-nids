@@ -32,6 +32,7 @@ def create_app(data_service=None, live_service=None):
 
 	max_upload_mb = config.get("web", {}).get("max_upload_mb", 50)
 	app.config["MAX_CONTENT_LENGTH"] = max_upload_mb * 1024 * 1024
+	app.config["TEMPLATES_AUTO_RELOAD"] = True
 
 	service = data_service if data_service is not None else NIDSDataService()
 	live = live_service if live_service is not None else LiveMonitorService()
@@ -52,12 +53,18 @@ def create_app(data_service=None, live_service=None):
 	def api_summary():
 		source = request.args.get("source", "auto")
 		run_id = _parse_optional_int(request.args.get("run_id"))
-		return jsonify(service.get_summary(source=source, run_id=run_id))
+		pcap_file = request.args.get("pcap_file") or None
+		return jsonify(service.get_summary(
+			source=source,
+			run_id=run_id,
+			pcap_file=pcap_file
+		))
 
 	@app.route("/api/flows")
 	def api_flows():
 		source = request.args.get("source", "auto")
 		run_id = _parse_optional_int(request.args.get("run_id"))
+		pcap_file = request.args.get("pcap_file") or None
 		status = request.args.get("status", "all")
 		detection_source = request.args.get("detection_source", "all")
 		search = request.args.get("search", "")
@@ -69,6 +76,7 @@ def create_app(data_service=None, live_service=None):
 		return jsonify(service.get_flows(
 			source=source,
 			run_id=run_id,
+			pcap_file=pcap_file,
 			status=status,
 			detection_source=detection_source,
 			search=search,
@@ -82,10 +90,13 @@ def create_app(data_service=None, live_service=None):
 	def api_alerts():
 		source = request.args.get("source", "auto")
 		run_id = _parse_optional_int(request.args.get("run_id"))
+		pcap_file = request.args.get("pcap_file") or None
 		alerts, source_used = service.get_rule_alerts(
 			source=source,
 			run_id=run_id
 		)
+		if pcap_file:
+			alerts = [a for a in alerts if a.get("pcap_file") == pcap_file]
 		return jsonify({
 			"source_used": source_used,
 			"count": len(alerts),
@@ -105,6 +116,37 @@ def create_app(data_service=None, live_service=None):
 	def api_runs():
 		limit = _parse_optional_int(request.args.get("limit")) or 20
 		return jsonify(service.get_runs(limit=limit))
+
+	@app.route("/api/runs/<int:run_id>", methods=["DELETE"])
+	def api_delete_run(run_id):
+		try:
+			return jsonify(service.delete_run(run_id))
+		except RuntimeError as e:
+			return jsonify({"error": str(e)}), 503
+		except Exception as e:
+			return jsonify({"error": f"Failed to delete run: {e}"}), 500
+
+	@app.route("/api/db/stats")
+	def api_db_stats():
+		return jsonify(service.get_db_stats())
+
+	@app.route("/api/db/clear", methods=["POST"])
+	def api_db_clear():
+		try:
+			return jsonify(service.clear_database())
+		except RuntimeError as e:
+			return jsonify({"error": str(e)}), 503
+		except Exception as e:
+			return jsonify({"error": f"Failed to clear database: {e}"}), 500
+
+	@app.route("/api/db/<action>", methods=["POST"])
+	def api_db_control(action):
+		if action not in ("start", "stop"):
+			return jsonify({"error": "Invalid action (use 'start' or 'stop')"}), 400
+		try:
+			return jsonify(service.control_database(action))
+		except RuntimeError as e:
+			return jsonify({"error": str(e)}), 500
 
 	@app.route("/api/config")
 	def api_config():
@@ -164,11 +206,19 @@ def create_app(data_service=None, live_service=None):
 				"error": f"Unsupported file type '{ext}'. Upload a .pcap or .pcapng file."
 			}), 400
 
+		save_to_db = request.form.get("save_to_db", "").lower() in (
+			"1", "true", "yes", "on"
+		)
+
 		try:
 			with tempfile.TemporaryDirectory() as tmpdir:
 				temp_path = Path(tmpdir) / filename
 				uploaded.save(temp_path)
-				result = service.analyze_pcap_file(temp_path, filename=filename)
+				result = service.analyze_pcap_file(
+					temp_path,
+					filename=filename,
+					save_to_db=save_to_db
+				)
 			return jsonify(result)
 		except ValueError as e:
 			return jsonify({"error": str(e)}), 400

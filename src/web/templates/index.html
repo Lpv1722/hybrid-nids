@@ -21,31 +21,44 @@
 				</button>
 				<button class="tab" data-tab="flows">Flows &amp; Anomalies</button>
 				<button class="tab" data-tab="analyze">Analyze PCAP</button>
+				<button class="tab" data-tab="database">Database</button>
 				<button class="tab" data-tab="system">Logs &amp; Config</button>
 			</nav>
 		</div>
 		<div class="topbar-right">
 			<div class="status-pills">
-				<span id="db-status" class="pill pill-muted">DB: checking...</span>
+				<button id="db-status" class="pill pill-muted pill-btn" type="button" title="Open Database Manager">DB: checking...</button>
 				<span id="model-status" class="pill pill-muted">ML: checking...</span>
 			</div>
-			<select id="source-select" class="control-select" title="Data source">
-				<option value="auto">Source: Auto</option>
-				<option value="csv">Source: Offline CSV</option>
-				<option value="postgres">Source: PostgreSQL</option>
-			</select>
-			<select id="run-select" class="control-select hidden" title="PostgreSQL analysis run">
-				<option value="">All Runs</option>
-			</select>
-			<label class="toggle-label" title="Auto-refresh every 5 seconds">
-				<input type="checkbox" id="auto-refresh">
-				<span>Auto 5s</span>
-			</label>
 			<button id="refresh-btn" class="btn btn-secondary">Refresh</button>
 		</div>
 	</header>
 
 	<main class="container">
+		<div id="dataset-bar" class="card dataset-bar">
+			<div class="dataset-info">
+				<span class="dataset-label">Data Source</span>
+				<span id="dataset-description" class="muted">Loading dataset...</span>
+			</div>
+			<div class="dataset-controls">
+				<select id="source-select" class="control-select" title="Data source" autocomplete="off">
+					<option value="auto" selected>Source: Auto</option>
+					<option value="csv">Source: Offline CSV</option>
+					<option value="postgres">Source: PostgreSQL</option>
+				</select>
+				<select id="pcap-select" class="control-select hidden" title="Filter by PCAP file">
+					<option value="">All PCAPs</option>
+				</select>
+				<select id="run-select" class="control-select hidden" title="PostgreSQL analysis run">
+					<option value="">All Runs</option>
+				</select>
+				<label class="toggle-label" title="Auto-refresh every 5 seconds">
+					<input type="checkbox" id="auto-refresh">
+					<span>Auto 5s</span>
+				</label>
+			</div>
+		</div>
+
 		<!-- OVERVIEW TAB -->
 		<section id="tab-overview" class="tab-panel active">
 			<div class="kpi-grid">
@@ -71,24 +84,63 @@
 				</div>
 			</div>
 
-			<div class="charts-grid">
-				<div class="card">
-					<div class="card-header">
-						<h2>Detection Source Breakdown</h2>
-						<span id="pcap-count" class="muted"></span>
+			<div class="card">
+				<div class="card-header">
+					<div class="header-title-group">
+						<h2 id="timeline-title">Traffic &amp; Anomalies Timeline</h2>
+						<button id="timeline-reset-run" class="btn btn-secondary btn-xs hidden">&larr; All Runs</button>
 					</div>
-					<div id="breakdown-bars" class="bar-list"></div>
-					<div class="divider"></div>
-					<div class="sub-header">Protocols</div>
-					<div id="protocol-pills" class="protocol-pills"></div>
+					<div class="chart-legend">
+						<span class="legend-item"><span class="legend-swatch swatch-cyan"></span>Normal</span>
+						<span class="legend-item"><span class="legend-swatch swatch-danger"></span>Anomalous</span>
+					</div>
 				</div>
+				<div id="timeline-chart" class="timeline-box"></div>
+			</div>
 
+			<div class="charts-grid">
 				<div class="card">
 					<div class="card-header">
 						<h2>Anomaly Score Distribution</h2>
 						<span class="muted">Lower (&lt; 0) = more anomalous</span>
 					</div>
 					<div id="score-histogram" class="histogram-box"></div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Anomaly Score vs Flow Volume</h2>
+						<div class="chart-legend">
+							<span class="legend-item"><span class="legend-swatch swatch-cyan"></span>Normal</span>
+							<span class="legend-item"><span class="legend-swatch swatch-danger"></span>ML</span>
+							<span class="legend-item"><span class="legend-swatch swatch-warn"></span>Rule</span>
+						</div>
+					</div>
+					<div id="scatter-chart" class="histogram-box"></div>
+				</div>
+			</div>
+
+			<div class="charts-grid-3">
+				<div class="card">
+					<div class="card-header">
+						<h2>Detection Breakdown</h2>
+						<span id="pcap-count" class="muted"></span>
+					</div>
+					<div id="breakdown-bars" class="bar-list"></div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>Protocol Distribution</h2>
+					</div>
+					<div id="protocol-donut" class="donut-wrap"></div>
+				</div>
+
+				<div class="card">
+					<div class="card-header">
+						<h2>TCP Handshake Status</h2>
+					</div>
+					<div id="handshake-donut" class="donut-wrap"></div>
 				</div>
 			</div>
 
@@ -130,6 +182,13 @@
 							<tr><td colspan="7" class="empty-cell">Loading alerts...</td></tr>
 						</tbody>
 					</table>
+				</div>
+				<div id="alerts-footer" class="alerts-footer hidden">
+					<div class="pagination-controls">
+						<button id="alerts-more-btn" class="btn btn-secondary">Show more</button>
+						<button id="alerts-collapse-btn" class="btn btn-secondary hidden">Collapse</button>
+					</div>
+					<span id="alerts-meta" class="muted"></span>
 				</div>
 			</div>
 		</section>
@@ -192,8 +251,12 @@
 
 			<div class="card">
 				<div class="card-header">
-					<h2>Live Packet Rate (Last 60 Seconds)</h2>
-					<span class="muted">Updates every 1s while running (red bar = alert fired)</span>
+					<h2>Live Traffic Rate (Last 60 Seconds)</h2>
+					<div class="chart-legend">
+						<span class="legend-item"><span class="legend-swatch swatch-ok"></span>Packets/s</span>
+						<span class="legend-item"><span class="legend-swatch swatch-cyan"></span>Bandwidth (KB/s)</span>
+						<span class="legend-item"><span class="legend-swatch swatch-danger"></span>Alert fired</span>
+					</div>
 				</div>
 				<div id="live-traffic-chart" class="histogram-box">
 					<div class="muted">Start live capture to view real-time traffic</div>
@@ -347,6 +410,10 @@
 						<strong>Drop a PCAP file here or choose a file</strong>
 						<span>Runs sliding-window rule checks + 20-feature Isolation Forest instantly</span>
 					</div>
+					<label class="toggle-label">
+						<input type="checkbox" id="upload-use-sql">
+						<span>Save to PostgreSQL</span>
+					</label>
 					<button id="analyze-btn" type="submit" class="btn btn-primary">Analyze PCAP</button>
 				</form>
 				<div id="upload-status" class="upload-status hidden"></div>
@@ -422,6 +489,72 @@
 			</div>
 		</section>
 
+		<!-- DATABASE TAB -->
+		<section id="tab-database" class="tab-panel">
+			<div class="card">
+				<div class="card-header">
+					<div class="header-title-group">
+						<h2>PostgreSQL Database Control</h2>
+						<span id="db-panel-pill" class="pill pill-muted">checking...</span>
+					</div>
+					<div class="db-actions-bar">
+						<button id="db-start-btn" class="btn btn-ok" type="button">Start PostgreSQL</button>
+						<button id="db-stop-btn" class="btn btn-secondary" type="button">Stop PostgreSQL</button>
+						<button id="db-refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+						<button id="db-clear-btn" class="btn btn-danger" type="button">Clear All Data</button>
+					</div>
+				</div>
+				<div id="db-panel-message" class="upload-status hidden"></div>
+			</div>
+
+			<div class="kpi-grid">
+				<div class="card kpi-card">
+					<div class="kpi-label">Database</div>
+					<div id="db-stat-name" class="kpi-value kpi-value-sm">nids_db</div>
+					<div id="db-stat-size" class="kpi-sub">Disk size: —</div>
+				</div>
+				<div class="card kpi-card">
+					<div class="kpi-label">Analysis Runs</div>
+					<div id="db-stat-runs" class="kpi-value">—</div>
+					<div class="kpi-sub">Offline &amp; live sessions</div>
+				</div>
+				<div class="card kpi-card kpi-ok">
+					<div class="kpi-label">Stored Flows</div>
+					<div id="db-stat-flows" class="kpi-value">—</div>
+					<div class="kpi-sub">network_flows table</div>
+				</div>
+				<div class="card kpi-card kpi-warn">
+					<div class="kpi-label">Stored Alerts</div>
+					<div id="db-stat-alerts" class="kpi-value">—</div>
+					<div class="kpi-sub">alerts table</div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-header">
+					<h2>Stored Analysis Runs</h2>
+					<span id="runs-status" class="muted"></span>
+				</div>
+				<div class="table-wrap">
+					<table class="data-table">
+						<thead>
+							<tr>
+								<th>Run ID</th>
+								<th>Mode</th>
+								<th>Started At</th>
+								<th>Flows</th>
+								<th>Alerts</th>
+								<th>Actions</th>
+							</tr>
+						</thead>
+						<tbody id="runs-tbody">
+							<tr><td colspan="6" class="empty-cell">Checking PostgreSQL...</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</section>
+
 		<!-- LOGS & CONFIG TAB -->
 		<section id="tab-system" class="tab-panel">
 			<div class="charts-grid">
@@ -438,30 +571,6 @@
 						<h2>Active Configuration (config.yaml)</h2>
 					</div>
 					<div id="config-grid" class="config-grid"></div>
-				</div>
-			</div>
-
-			<div class="card">
-				<div class="card-header">
-					<h2>PostgreSQL Analysis Runs</h2>
-					<span id="runs-status" class="muted"></span>
-				</div>
-				<div class="table-wrap">
-					<table class="data-table">
-						<thead>
-							<tr>
-								<th>Run ID</th>
-								<th>Mode</th>
-								<th>Started At</th>
-								<th>Flows</th>
-								<th>Alerts</th>
-								<th>Action</th>
-							</tr>
-						</thead>
-						<tbody id="runs-tbody">
-							<tr><td colspan="6" class="empty-cell">Checking PostgreSQL...</td></tr>
-						</tbody>
-					</table>
 				</div>
 			</div>
 		</section>

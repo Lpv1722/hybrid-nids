@@ -45,6 +45,7 @@ class TestWebDashboard(unittest.TestCase):
 				"protocol": 6,
 				"packet_count": 10,
 				"total_bytes": 1200,
+				"start_time": 100.0,
 				"duration": 1.5,
 				"anomaly_score": -0.15,
 				"status": "Anomaly",
@@ -65,6 +66,7 @@ class TestWebDashboard(unittest.TestCase):
 				"protocol": 17,
 				"packet_count": 2,
 				"total_bytes": 160,
+				"start_time": 160.0,
 				"duration": 0.05,
 				"anomaly_score": 0.18,
 				"status": "Normal",
@@ -157,6 +159,9 @@ class TestWebDashboard(unittest.TestCase):
 		self.assertEqual(data["anomaly_rate"], 50.0)
 		self.assertEqual(data["rule_alert_count"], 1)
 		self.assertEqual(data["detection_breakdown"]["ML + Rule"], 1)
+		self.assertEqual(data["connection_status_breakdown"]["incomplete"], 1)
+		self.assertEqual(len(data["scatter_points"]), 2)
+		self.assertGreater(len(data["timeline"]), 0)
 
 	def test_flows_filtering_and_search(self):
 		res = self.client.get("/api/flows?source=csv&status=Anomaly&search=192.168.1.10")
@@ -194,13 +199,18 @@ class TestWebDashboard(unittest.TestCase):
 		with open(pcap_path, "rb") as f:
 			res = self.client.post(
 				"/api/analyze",
-				data={"file": (io.BytesIO(f.read()), "upload_scan.pcap")},
+				data={
+					"file": (io.BytesIO(f.read()), "upload_scan.pcap"),
+					"save_to_db": "true"
+				},
 				content_type="multipart/form-data"
 			)
 
 		self.assertEqual(res.status_code, 200)
 		payload = res.get_json()
 		self.assertEqual(payload["filename"], "upload_scan.pcap")
+		self.assertFalse(payload["saved_to_db"])
+		self.assertIn("offline", payload["db_error"].lower())
 		self.assertEqual(payload["summary"]["total_flows"], 60)
 		self.assertEqual(len(payload["rule_alerts"]), 1)
 		self.assertEqual(payload["rule_alerts"][0]["rule_alert"], "Possible Port Scan")
@@ -261,6 +271,88 @@ class TestWebDashboard(unittest.TestCase):
 		clear_res = self.client.post("/api/live/clear")
 		self.assertEqual(clear_res.status_code, 200)
 		self.assertEqual(clear_res.get_json()["packets_captured"], 0)
+
+	def test_auto_source_prefers_postgres_when_available(self):
+		service = self.app.extensions["nids_service"]
+		pg_df = pd.DataFrame([
+			{
+				"id": 1,
+				"run_id": 7,
+				"run_mode": "offline",
+				"run_started_label": "12-07 10:00",
+				"src_ip": "10.10.10.10",
+				"dst_ip": "10.10.10.20",
+				"src_port": 55555,
+				"dst_port": 443,
+				"protocol": 6,
+				"packet_count": 5,
+				"total_bytes": 500,
+				"duration": 0.5,
+				"anomaly_score": -0.1,
+				"status": "Anomaly",
+				"detection_source": "ML",
+				"rule_alert": "",
+				"start_time": 1700000000.0
+			},
+			{
+				"id": 2,
+				"run_id": 8,
+				"run_mode": "live",
+				"run_started_label": "12-08 11:00",
+				"src_ip": "10.10.10.11",
+				"dst_ip": "10.10.10.20",
+				"src_port": 55556,
+				"dst_port": 80,
+				"protocol": 6,
+				"packet_count": 3,
+				"total_bytes": 300,
+				"duration": 0.2,
+				"anomaly_score": 0.15,
+				"status": "Normal",
+				"detection_source": "None",
+				"rule_alert": "",
+				"start_time": 1700090000.0
+			}
+		])
+		service._load_postgres_flows = lambda run_id=None: pg_df
+		service._get_postgres_alerts = lambda run_id=None: []
+		service.is_db_available = lambda: True
+
+		summary = self.client.get("/api/summary?source=auto").get_json()
+		self.assertEqual(summary["source_used"], "postgres")
+		self.assertEqual(summary["total_flows"], 2)
+		self.assertEqual(summary["timeline_mode"], "runs")
+		self.assertEqual(len(summary["timeline"]), 2)
+		self.assertEqual(summary["timeline"][0]["label"], "Run #7")
+		self.assertEqual(summary["top_anomalous_sources"][0]["ip"], "10.10.10.10")
+
+	def test_database_management_endpoints(self):
+		service = self.app.extensions["nids_service"]
+
+		stats = self.client.get("/api/db/stats").get_json()
+		self.assertIn("connected", stats)
+		self.assertEqual(stats["database"], "nids_db")
+
+		# Invalid action returns 400
+		bad = self.client.post("/api/db/restart")
+		self.assertEqual(bad.status_code, 400)
+
+		# Mocked delete & clear succeed cleanly
+		service.delete_run = lambda rid: {
+			"deleted_run_id": rid,
+			"deleted_runs": 1,
+			"deleted_flows": 10,
+			"deleted_alerts": 2
+		}
+		service.clear_database = lambda: {"cleared": True}
+
+		del_res = self.client.delete("/api/runs/7")
+		self.assertEqual(del_res.status_code, 200)
+		self.assertEqual(del_res.get_json()["deleted_flows"], 10)
+
+		clr_res = self.client.post("/api/db/clear")
+		self.assertEqual(clr_res.status_code, 200)
+		self.assertTrue(clr_res.get_json()["cleared"])
 
 
 if __name__ == "__main__":
